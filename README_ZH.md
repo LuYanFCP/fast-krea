@@ -167,6 +167,7 @@ cmd /c "`"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Bui
 1. **Comfy-Org NVFP4 权重的两个隐藏约定（`comfy-kitchen`）**：
    - `Comfy-Org/Krea-2` 的 `weight_scale` 在磁盘上**已经是 Blackwell 128×4 `to_blocked` 预重排格式**，加载时不可二次 swizzle；
    - 4-bit E2M1 打包顺序为 **`HiFirst = true`**（高 4 位存偶数列、低 4 位存奇数列），与默认低位优先相反，弄反会导致相邻列两两互换、输出纯噪点。
+   - **NVFP4 上的 LoRA 融合必须沿用 checkpoint 原始的 block scale。** 若按融合后的 block amax 重新推导每个 16 元素 UE4M3 微缩放，会把「最大码值不是 6」的 block 重新归一化，使数值落在 E2M1 网格之外，注入与 LoRA 增量同量级的量化噪声（零强度融合就能让输出变化 `cos_sim = 0.91`）。`requantize_nvfp4_preserving_scales()` 保留原始全局 scale 与 block scale，仅在融合值真正溢出时放大对应 block 的 scale，因此无增量的往返是逐位无损的。
 2. **Krea-2 架构与数学细节**：
    - DiT 的 `RMSNorm` 权重是 `scale + 1.0`（`eps = 1e-5`），而 Qwen3-VL（`eps = 1e-6`）与 Qwen-Image VAE（`eps = 1e-12`）直接乘以 `weight` / `gamma`；
    - `DoubleSharedModulation` 切分 `tproj + mod.lin` 的严格顺序为 `(prescale, preshift, pregate, postscale, postshift, postgate)`；

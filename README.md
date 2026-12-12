@@ -174,6 +174,7 @@ point it at this repository's own `models/` directory.
 1. **Comfy-Org NVFP4 Storage Conventions (`comfy-kitchen`)**:
    - `weight_scale` in `Comfy-Org/Krea-2` NVFP4 checkpoints is **already pre-swizzled** in Blackwell 128×4 `to_blocked` layout on disk—do not swizzle it a second time.
    - 4-bit E2M1 nibble packing uses **`HiFirst = true`** (high nibble = even column, low nibble = odd column). Getting this reversed swaps every adjacent pair of columns and produces pure noise.
+   - **LoRA merge on NVFP4 must preserve the checkpoint's block scales.** Re-deriving every 16-element UE4M3 micro-scale from the merged block amax re-normalizes blocks whose largest code is not 6 and lands the values off the E2M1 grid, injecting noise on the same order as the LoRA delta itself (a no-op merge changed the output by `cos_sim = 0.91`). `requantize_nvfp4_preserving_scales()` keeps the original global + per-block scales and only grows a block scale when the merged values actually overflow, which makes a no-delta round trip bit-exact.
 2. **Krea-2 Exact Math Quirks**:
    - DiT `RMSNorm` uses `scale + 1.0` (`eps = 1e-5`), whereas Qwen3-VL (`eps = 1e-6`) and Qwen-Image VAE (`eps = 1e-12`) use `weight` / `gamma` directly without `+ 1.0`.
    - `DoubleSharedModulation` splits `tproj + mod.lin` in the exact order `(prescale, preshift, pregate, postscale, postshift, postgate)`.

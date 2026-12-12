@@ -1063,14 +1063,11 @@ bool Krea2DitEngine::load_weights(
                 w_dst, s_dst, w_scale_inout, d_merge_w,
                 d.out_features, d.in_features, load_stream, /*swizzled_scales=*/true);
             if (!apply_lora_deltas_bf16(canon, d_merge_w, d.out_features, d.in_features)) return false;
-            compute_amax_bf16_gpu(d_merge_w, d_amax, numel, load_stream);
-            float h_amax = 0.0f;
-            cudaMemcpyAsync(&h_amax, d_amax, sizeof(float), cudaMemcpyDeviceToHost, load_stream);
-            cudaStreamSynchronize(load_stream);
-            const float new_scale_2 = std::max(h_amax / (6.0f * 448.0f), 1e-12f);
-            quantize_bf16_to_nvfp4_vec16(
-                d_merge_w, w_dst, s_dst, d.out_features, d.in_features, new_scale_2, load_stream);
-            w_scale_inout = new_scale_2;
+            // Keep the checkpoint's global scale and per-block UE4M3 scales; only blocks that no
+            // longer fit the E2M1 grid are rescaled. Re-normalizing every block here would inject
+            // quantization noise comparable to the LoRA delta itself.
+            requantize_nvfp4_preserving_scales(
+                d_merge_w, w_dst, s_dst, d.out_features, d.in_features, w_scale_inout, load_stream);
         }
         auto tm1 = std::chrono::high_resolution_clock::now();
         lora_merge_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
@@ -1259,17 +1256,12 @@ bool Krea2DitEngine::load_weights(
                     d_stream_w, d_stream_sf, w_sc, d_merge_w,
                     d.out_features, d.in_features, load_stream, /*swizzled_scales=*/true);
                 if (!apply_lora_deltas_bf16(canon, d_merge_w, d.out_features, d.in_features)) return false;
-                compute_amax_bf16_gpu(d_merge_w, d_amax, numel, load_stream);
-                float h_amax = 0.0f;
-                cudaMemcpyAsync(&h_amax, d_amax, sizeof(float), cudaMemcpyDeviceToHost, load_stream);
-                cudaStreamSynchronize(load_stream);
-                const float new_scale_2 = std::max(h_amax / (6.0f * 448.0f), 1e-12f);
-                quantize_bf16_to_nvfp4_vec16(
-                    d_merge_w, d_stream_w, d_stream_sf, d.out_features, d.in_features, new_scale_2, load_stream);
+                // Preserve the checkpoint's global + per-block scales (see the resident path).
+                requantize_nvfp4_preserving_scales(
+                    d_merge_w, d_stream_w, d_stream_sf, d.out_features, d.in_features, w_sc, load_stream);
                 cudaMemcpyAsync(h_blob + lo.weight_off, d_stream_w, lo.weight_bytes, cudaMemcpyDeviceToHost, load_stream);
                 cudaMemcpyAsync(h_blob + lo.scale_off, d_stream_sf, lo.scale_bytes, cudaMemcpyDeviceToHost, load_stream);
                 cudaStreamSynchronize(load_stream);
-                w_sc = new_scale_2;
             }
             auto tm1 = std::chrono::high_resolution_clock::now();
             lora_merge_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();

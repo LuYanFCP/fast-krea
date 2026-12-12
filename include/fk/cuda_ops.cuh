@@ -203,6 +203,20 @@ void quantize_bf16_to_nvfp4_vec16(
     float global_scale = 1.0f,
     cudaStream_t stream = nullptr);
 
+// Delta-aware re-quantization for the LoRA weight-space merge: re-encodes `src[rows, k]` (BF16,
+// already containing the merged delta) on the *existing* UE4M3 block scales in
+// `dst_scales_swizzled`, which are only grown for blocks that no longer fit the E2M1 grid.
+// A dequant -> requant round trip without a delta is therefore bit-exact, whereas
+// quantize_bf16_to_nvfp4_vec16 re-normalizes every block and loses precision.
+void requantize_nvfp4_preserving_scales(
+    const __nv_bfloat16* src,
+    uint8_t* dst_fp4,
+    uint8_t* dst_scales_swizzled,
+    int rows,
+    int k,
+    float global_scale,
+    cudaStream_t stream = nullptr);
+
 // Fused RMSNorm + AdaLN Modulation -> NVFP4 (E2M1 HiFirst=true + 128x4 Swizzled UE4M3):
 // Eliminates writing/re-reading intermediate BF16 tensor [rows, hidden_dim].
 // Requires hidden_dim % 16 == 0.

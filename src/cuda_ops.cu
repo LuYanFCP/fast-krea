@@ -1128,7 +1128,105 @@ __global__ void precompute_rope3d_tables_f32_kernel(
     out_sin[idx] = static_cast<float>(s);
 }
 
+// Delta-aware NVFP4 re-quantization used by the LoRA weight-space merge.
+//
+// Unlike quantize_bf16_to_nvfp4_vec16 (which derives every 16-element micro-scale from the
+// block amax), this kernel *keeps the checkpoint's existing UE4M3 block scale* and only
+// re-encodes the values on the original E2M1 grid. That makes a dequant -> requant round trip
+// bit-exact when no delta was added, and keeps the merge noise at the level of the original
+// quantization instead of re-normalizing (and thereby degrading) every block.
+//
+// A block scale is only grown when the merged values no longer fit the original grid
+// (amax > 6 * block_scale * global_scale), and then just enough to avoid E2M1 saturation.
+__global__ void requantize_nvfp4_preserving_scales_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst_fp4,
+    uint8_t* __restrict__ dst_scales_swizzled,
+    int rows,
+    int k,
+    int k_sf,
+    int k_tiles,
+    float global_scale,
+    float inv_global) {
+    const int row = static_cast<int>(blockIdx.y);
+    const int kb  = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= rows || kb >= k_sf) return;
+
+    const __nv_bfloat16* in_ptr = src + static_cast<size_t>(row) * k + kb * 16;
+    float vals[16];
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(in_ptr),     vals);
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(in_ptr + 8), vals + 8);
+
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        amax = fmaxf(amax, fabsf(vals[i]));
+    }
+
+    uint8_t* sf_ptr = dst_scales_swizzled + nvfp4_swizzle_offset(row, kb, k_tiles);
+    __nv_fp8_e4m3 s_obj;
+    s_obj.__x = *sf_ptr;
+    float s_quant = static_cast<float>(s_obj) * global_scale;
+
+    // Grow the micro-scale only when the merged block genuinely overflows the original E2M1
+    // grid. The 2% margin absorbs the BF16 rounding of the dequantized values (a block whose
+    // largest code is 6 dequantizes to 6*s*G +/- 0.2%), so untouched blocks stay bit-exact
+    // instead of being re-normalized by one UE4M3 step (~6%).
+    if (amax > 6.0f * s_quant * 1.02f) {
+        float s_raw = (amax / 6.0f) * inv_global;
+        if (s_raw > 448.0f) s_raw = 448.0f;
+        __nv_fp8_storage_t nb = __nv_cvt_float_to_fp8(s_raw, __NV_SATFINITE, __NV_E4M3) & 0x7Fu;
+        __nv_fp8_e4m3 nb_obj;
+        nb_obj.__x = nb;
+        // Round up until the block fits, so no value saturates at the E2M1 maximum.
+        while (nb < 0x7Eu && static_cast<float>(nb_obj) * global_scale * 6.0f < amax) {
+            ++nb;
+            nb_obj.__x = nb;
+        }
+        *sf_ptr = static_cast<uint8_t>(nb);
+        s_quant = static_cast<float>(nb_obj) * global_scale;
+    }
+
+    const float inv_s = (s_quant > 0.0f) ? (1.0f / s_quant) : 0.0f;
+
+    uint8_t* out_fp4 = dst_fp4 + static_cast<size_t>(row) * (k >> 1) + kb * 8;
+    uint32_t w0 = 0u, w1 = 0u;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 pair = make_float2(vals[2 * j + 1] * inv_s, vals[2 * j] * inv_s);
+        uint32_t packed = static_cast<uint32_t>(__nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest)) & 0xFFu;
+        w0 |= (packed << (j * 8));
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int jj = j + 4;
+        float2 pair = make_float2(vals[2 * jj + 1] * inv_s, vals[2 * jj] * inv_s);
+        uint32_t packed = static_cast<uint32_t>(__nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest)) & 0xFFu;
+        w1 |= (packed << (j * 8));
+    }
+    *reinterpret_cast<uint2*>(out_fp4) = make_uint2(w0, w1);
+}
+
 } // namespace
+
+void requantize_nvfp4_preserving_scales(
+    const __nv_bfloat16* src,
+    uint8_t* dst_fp4,
+    uint8_t* dst_scales_swizzled,
+    int rows,
+    int k,
+    float global_scale,
+    cudaStream_t stream) {
+    if (rows <= 0 || k <= 0) return;
+    const int k_sf = k / 16;
+    const int k_tiles = (k_sf + 3) / 4;
+    const float inv_global = (global_scale > 0.0f) ? (1.0f / global_scale) : 1.0f;
+    const int threads = (k_sf >= 256) ? 256 : 128;
+    dim3 block(threads);
+    dim3 grid((k_sf + threads - 1) / threads, rows);
+    requantize_nvfp4_preserving_scales_kernel<<<grid, block, 0, stream>>>(
+        src, dst_fp4, dst_scales_swizzled, rows, k, k_sf, k_tiles, global_scale, inv_global);
+}
 
 void quantize_bf16_to_nvfp4_vec16(
     const __nv_bfloat16* src,
