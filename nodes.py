@@ -132,6 +132,7 @@ class FastKreaModelLoader:
                 "tokenizer_dir": ("STRING", {"default": "text_encoders/qwen3vl_tokenizer", "multiline": False}),
                 "vae": (list_model_files("vae", "vae"), {"default": AUTO}),
                 "residency": (["auto", "resident", "staged"], {"default": "auto"}),
+                "lora_mode": (["side", "merge"], {"default": "side"}),
                 "max_resident_blocks": ("INT", {"default": -1, "min": -1, "max": 28, "step": 1}),
                 "executable": ("STRING", {"default": "", "multiline": False}),
             },
@@ -146,7 +147,7 @@ class FastKreaModelLoader:
     CATEGORY = CATEGORY
 
     def load(self, model_dir, dit, text_encoder, tokenizer_dir, vae, residency,
-             max_resident_blocks, executable, loras=None):
+             max_resident_blocks, executable, lora_mode="side", loras=None):
         model_dir = str(model_dir).strip() or default_model_dir()
         if not Path(model_dir).is_dir():
             raise FastKreaError(f"model_dir does not exist: {model_dir}")
@@ -160,6 +161,7 @@ class FastKreaModelLoader:
             loras=[(str(spec["path"]), float(spec["strength"])) for spec in (loras or [])],
             residency=residency,
             max_resident_blocks=int(max_resident_blocks),
+            lora_mode=str(lora_mode),
         )
 
         if launch.tokenizer_dir and not (Path(launch.tokenizer_dir) / "vocab.json").is_file():

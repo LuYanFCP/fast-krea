@@ -31,9 +31,10 @@ On an **RTX 5080 (16 GB, Windows WDDM)**, `fast-krea` keeps the entire 3-model p
 - **Tiled Qwen-Image VAE & Zero-Dependency PNG Writer**:
   - Exploits `T=1` CausalConv3d equivalence (`kT=2` 2D 3×3 slice, `48.3 MiB` weights) in NHWC BF16 Tensor Core GEMMs.
   - Overlap-feathered tiled decoding keeps peak VAE VRAM at `~354 MiB` (`1024×1024`) and `~468 MiB` (`2048×2048`).
-- **Zero-Overhead Multi-LoRA Stacking (`--lora`)**:
+- **Multi-LoRA Stacking (`--lora`, `--lora-mode`)**:
   - Supports Diffusers/PEFT (`lora_A/B`), native, and Kohya (`lora_down/up` + `.alpha`) `.safetensors` LoRAs.
-  - Merges stacked LoRAs on GPU at load time and re-quantizes back to target precision (`NVFP4`/`FP8`/`BF16`), adding **0 ms** to inference latency.
+  - `--lora-mode merge` (default): fuses stacked LoRAs on GPU at load time and re-quantizes back to target precision — **0 ms** inference overhead, but on **NVFP4 only ~13% of the delta survives** the 4-bit grid.
+  - `--lora-mode side`: keeps the quantized weights **bit-exact** and adds `scale * B (A x)` as a BF16 side branch at runtime — **zero quantization loss** (~1% extra FLOPs, ~20% wall-clock at 2560x1088), and the strength can be changed **per request** (`"lora_scale"` in `--serve`) without reloading.
 
 ---
 
@@ -201,7 +202,7 @@ point it at this repository's own `models/` directory.
 - [src/flash_attn.cu](src/flash_attn.cu) — PTX Tensor Core FlashAttention-2 (FP16-MMA & FP8 E4M3)
 - [src/qwen3_tokenizer.cpp](src/qwen3_tokenizer.cpp) & [src/qwen3_encoder.cu](src/qwen3_encoder.cu) — Zero-Python Qwen3-VL BPE tokenizer & FP8 text encoder
 - [src/qwen_vae.cu](src/qwen_vae.cu) & [src/png_writer.cpp](src/png_writer.cpp) — Tiled Qwen-Image VAE decoder & pure-C++ PNG writer
-- [src/lora.cpp](src/lora.cpp) — Multi-LoRA safetensors parser & GPU weight-space merger
+- [src/lora.cpp](src/lora.cpp) — Multi-LoRA safetensors parser & GPU weight-space merger (plus `--lora-mode side` runtime branches)
 - [src/safetensors.cpp](src/safetensors.cpp) & [src/memory.cpp](src/memory.cpp) — `mmap` reader, WDDM VRAM budget planner, `VramArena` & `AsyncWeightStreamer`
 - [tests/](tests/) — Verification suites (`test_core`, `test_dit_e2e`, `test_encoder`, `test_vae`, `test_lora`)
 - [src/json_mini.cpp](src/json_mini.cpp) & [include/fk/json_mini.h](include/fk/json_mini.h) — Dependency-free JSON helpers for the `--serve` protocol

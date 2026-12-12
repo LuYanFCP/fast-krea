@@ -233,6 +233,22 @@ void Krea2DitEngine::unload() noexcept {
     pinned_stream_blocks_.free();
     arena_.destroy();
     cublas_lt_.destroy();
+
+    for (void* p : lora_allocs_) {
+        cudaFree(p);
+    }
+    lora_allocs_.clear();
+    lora_branches_.clear();
+    block_lora_ptrs_.clear();
+    lora_branch_bytes_ = 0;
+    if (d_lora_scratch_) {
+        cudaFree(d_lora_scratch_);
+        d_lora_scratch_ = nullptr;
+    }
+    lora_scratch_rows_ = 0;
+    lora_scratch_rank_ = 0;
+    lora_runtime_scale_ = 1.0f;
+    lora_mode_ = LoraMode::Merge;
     if (weight_pool_) {
         cudaFree(weight_pool_);
         weight_pool_ = nullptr;
@@ -501,8 +517,10 @@ size_t Krea2DitEngine::bind_from_safetensors(const SafetensorsFile& sf, QuantFor
 Krea2DitEngine::DeviceBlock Krea2DitEngine::materialize_block_view(
     uint8_t* blob_base,
     const BlockBlobLayout& layout,
-    const BlockScalarScales& scales) noexcept {
-    auto mat_lin = [&](const LinearBlobOffsets& lo, float w_scale) -> DeviceLinear {
+    const BlockScalarScales& scales,
+    const BlockLoraPtrs* lora) noexcept {
+    auto mat_lin = [&](const LinearBlobOffsets& lo, float w_scale,
+                       const std::vector<LoraBranch>* branches) -> DeviceLinear {
         DeviceLinear dl;
         dl.format = lo.format;
         dl.weight = blob_base + lo.weight_off;
@@ -511,18 +529,19 @@ Krea2DitEngine::DeviceBlock Krea2DitEngine::materialize_block_view(
         dl.out_features = lo.out_features;
         dl.in_features = lo.in_features;
         dl.full_precision_matmul = lo.full_precision_matmul;
+        dl.lora = branches;
         return dl;
     };
 
     DeviceBlock db;
-    db.attn_wq   = mat_lin(layout.attn_wq,   scales.attn_wq);
-    db.attn_wk   = mat_lin(layout.attn_wk,   scales.attn_wk);
-    db.attn_wv   = mat_lin(layout.attn_wv,   scales.attn_wv);
-    db.attn_gate = mat_lin(layout.attn_gate, scales.attn_gate);
-    db.attn_wo   = mat_lin(layout.attn_wo,   scales.attn_wo);
-    db.mlp_gate  = mat_lin(layout.mlp_gate,  scales.mlp_gate);
-    db.mlp_up    = mat_lin(layout.mlp_up,    scales.mlp_up);
-    db.mlp_down  = mat_lin(layout.mlp_down,  scales.mlp_down);
+    db.attn_wq   = mat_lin(layout.attn_wq,   scales.attn_wq,   lora ? lora->attn_wq   : nullptr);
+    db.attn_wk   = mat_lin(layout.attn_wk,   scales.attn_wk,   lora ? lora->attn_wk   : nullptr);
+    db.attn_wv   = mat_lin(layout.attn_wv,   scales.attn_wv,   lora ? lora->attn_wv   : nullptr);
+    db.attn_gate = mat_lin(layout.attn_gate, scales.attn_gate, lora ? lora->attn_gate : nullptr);
+    db.attn_wo   = mat_lin(layout.attn_wo,   scales.attn_wo,   lora ? lora->attn_wo   : nullptr);
+    db.mlp_gate  = mat_lin(layout.mlp_gate,  scales.mlp_gate,  lora ? lora->mlp_gate  : nullptr);
+    db.mlp_up    = mat_lin(layout.mlp_up,    scales.mlp_up,    lora ? lora->mlp_up    : nullptr);
+    db.mlp_down  = mat_lin(layout.mlp_down,  scales.mlp_down,  lora ? lora->mlp_down  : nullptr);
 
     db.prenorm_scale  = reinterpret_cast<__nv_bfloat16*>(blob_base + layout.prenorm_scale_off);
     db.postnorm_scale = reinterpret_cast<__nv_bfloat16*>(blob_base + layout.postnorm_scale_off);
@@ -541,8 +560,10 @@ bool Krea2DitEngine::load_weights(
     int max_resident_blocks,
     double* load_ms_out,
     std::string* err_out,
-    const std::vector<LoraSpec>& loras) {
+    const std::vector<LoraSpec>& loras,
+    LoraMode lora_mode) {
     unload();
+    lora_mode_ = lora_mode;
     auto t0 = std::chrono::high_resolution_clock::now();
 
     LoraBundle lora_bundle;
@@ -923,8 +944,87 @@ bool Krea2DitEngine::load_weights(
     double lora_merge_ms = 0.0;
     size_t lora_layers_merged = 0;
 
+    // Canonical key -> base weight format, so LoraMode::Side can tell which layers would lose
+    // precision to a re-quantized merge (NVFP4 / FP8) and therefore need a runtime branch.
+    std::unordered_map<std::string, QuantFormat> key_formats;
+    {
+        auto note = [&](const LinearWeightDesc& d) { key_formats[strip_weight_suffix(d.weight_name)] = d.format; };
+        auto note_block = [&](const Krea2BlockDesc& b) {
+            note(b.attn_wq); note(b.attn_wk); note(b.attn_wv); note(b.attn_gate); note(b.attn_wo);
+            note(b.mlp_gate); note(b.mlp_up); note(b.mlp_down);
+        };
+        for (const auto& b : blocks_) note_block(b);
+        for (const auto& b : txtfusion_layerwise_) note_block(b);
+        for (const auto& b : txtfusion_refiner_) note_block(b);
+        note(resident_.first); note(resident_.last_linear);
+        note(resident_.tmlp_0); note(resident_.tmlp_2); note(resident_.tproj_1);
+        note(resident_.txtmlp_1); note(resident_.txtmlp_3);
+    }
+    auto is_quantized_key = [&](const std::string& canon) -> bool {
+        auto it = key_formats.find(canon);
+        return it != key_formats.end() && it->second != QuantFormat::BF16;
+    };
+    const bool side_mode = (lora_mode_ == LoraMode::Side) && has_loras;
+
+    // LoraMode::Side: upload A/B for every quantized layer and keep the base weights bit-exact.
+    if (side_mode) {
+        int max_rank = 0;
+        size_t branch_layers = 0, branch_count = 0;
+        for (const auto& kv : lora_bundle.layers()) {
+            const std::string& canon = kv.first;
+            if (!is_quantized_key(canon)) continue; // BF16 layers keep the lossless load-time merge
+            std::vector<LoraBranch>& out = lora_branches_[canon];
+            for (const LoraLayerDelta& delta : kv.second) {
+                const size_t a_elems = static_cast<size_t>(delta.rank) * static_cast<size_t>(delta.in_features);
+                const size_t b_elems = static_cast<size_t>(delta.out_features) * static_cast<size_t>(delta.rank);
+                LoraBranch br;
+                br.rank = delta.rank;
+                br.out_features = delta.out_features;
+                br.in_features = delta.in_features;
+                br.scale = delta.scale;
+                if (cudaMalloc(reinterpret_cast<void**>(&br.d_a), a_elems * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                    cudaMalloc(reinterpret_cast<void**>(&br.d_b), b_elems * sizeof(__nv_bfloat16)) != cudaSuccess) {
+                    if (err_out) *err_out = "cudaMalloc failed for LoRA side branch of '" + canon + "'";
+                    return false;
+                }
+                lora_allocs_.push_back(br.d_a);
+                lora_allocs_.push_back(br.d_b);
+                auto upload = [&](const TensorInfo* ti, __nv_bfloat16* dst, size_t elems) {
+                    const size_t nbytes = static_cast<size_t>(ti->nbytes());
+                    if (ti->dtype == DType::BF16) {
+                        cudaMemcpyAsync(dst, delta.sf->data_ptr(*ti), nbytes, cudaMemcpyHostToDevice, load_stream);
+                    } else {
+                        void* raw = nullptr;
+                        if (cudaMalloc(&raw, align_up(nbytes)) != cudaSuccess) return false;
+                        lora_allocs_.push_back(raw); // freed on unload(); tiny staging copy
+                        cudaMemcpyAsync(raw, delta.sf->data_ptr(*ti), nbytes, cudaMemcpyHostToDevice, load_stream);
+                        convert_to_bf16_gpu(raw, ti->dtype, dst, elems, load_stream);
+                    }
+                    return true;
+                };
+                if (!upload(delta.lora_a, br.d_a, a_elems) || !upload(delta.lora_b, br.d_b, b_elems)) {
+                    if (err_out) *err_out = "Failed to stage LoRA side-branch tensors for '" + canon + "'";
+                    return false;
+                }
+                out.push_back(br);
+                lora_branch_bytes_ += (a_elems + b_elems) * sizeof(__nv_bfloat16);
+                max_rank = std::max(max_rank, delta.rank);
+                ++branch_count;
+            }
+            if (!out.empty()) ++branch_layers;
+        }
+        if (branch_count > 0) {
+            if (!ensure_lora_scratch(4096, max_rank, err_out)) return false;
+            cudaStreamSynchronize(load_stream);
+            std::printf("[LoRA] Side-branch mode: %zu branch(es) on %zu quantized layer(s), %.1f MiB VRAM "
+                        "(base weights untouched, ~1%% extra FLOPs, 0 quantization loss)\n",
+                        branch_count, branch_layers, static_cast<double>(lora_branch_bytes_) / (1024.0 * 1024.0));
+        }
+    }
+
     auto apply_lora_deltas_bf16 = [&](const std::string& canon_key, __nv_bfloat16* d_w_bf16, int out_f, int in_f) -> bool {
         if (!active_lora_merge) return true;
+        if (side_mode && is_quantized_key(canon_key)) return true; // handled by the runtime branch
         const std::vector<LoraLayerDelta>* deltas = lora_bundle.find_deltas(canon_key);
         if (!deltas) return true;
 
@@ -974,6 +1074,27 @@ bool Krea2DitEngine::load_weights(
         ++lora_layers_merged;
         return true;
     };
+
+    // Per-block side-branch pointers (LoraMode::Side). Built once so the per-step block views
+    // never touch the string map.
+    if (side_mode) {
+        block_lora_ptrs_.assign(static_cast<size_t>(N_blocks), BlockLoraPtrs{});
+        for (int i = 0; i < N_blocks; ++i) {
+            auto get = [&](const char* sub) -> const std::vector<LoraBranch>* {
+                auto it = lora_branches_.find("blocks." + std::to_string(i) + "." + sub);
+                return it == lora_branches_.end() ? nullptr : &it->second;
+            };
+            BlockLoraPtrs& p = block_lora_ptrs_[static_cast<size_t>(i)];
+            p.attn_wq = get("attn.wq");
+            p.attn_wk = get("attn.wk");
+            p.attn_wv = get("attn.wv");
+            p.attn_gate = get("attn.gate");
+            p.attn_wo = get("attn.wo");
+            p.mlp_gate = get("mlp.gate");
+            p.mlp_up = get("mlp.up");
+            p.mlp_down = get("mlp.down");
+        }
+    }
 
     // Pre-reserved host staging for FP8 device scale floats uploaded asynchronously on load_stream
     std::vector<float> fp8_scale_staging;
@@ -1079,6 +1200,10 @@ bool Krea2DitEngine::load_weights(
         out.format = d.format;
         out.out_features = d.out_features;
         out.in_features = d.in_features;
+        {
+            auto it = lora_branches_.find(strip_weight_suffix(d.weight_name));
+            if (it != lora_branches_.end()) out.lora = &it->second;
+        }
         out.full_precision_matmul = d.full_precision_matmul;
 
         float w_scale = 1.0f;
@@ -1191,7 +1316,9 @@ bool Krea2DitEngine::load_weights(
         up_norm(b.knorm_scale,    block_blob_layout_.knorm_scale_off);
         up_norm(b.mod_lin,        block_blob_layout_.mod_lin_off);
 
-        dev_blocks_.push_back(materialize_block_view(blob, block_blob_layout_, sc));
+        dev_blocks_.push_back(materialize_block_view(
+            blob, block_blob_layout_, sc,
+            (i < static_cast<int>(block_lora_ptrs_.size())) ? &block_lora_ptrs_[i] : nullptr));
     }
 
     // 7. Pack streamed DiT blocks [R .. N_blocks-1] into pinned host memory (overlapped with GPU H2D above!)
@@ -1331,6 +1458,60 @@ bool Krea2DitEngine::ensure_arena(size_t required_bytes, std::string* err_out) {
     return arena_.init(required_bytes, budget_, err_out);
 }
 
+bool Krea2DitEngine::ensure_lora_scratch(int rows, int rank, std::string* err_out) {
+    if (rows <= 0 || rank <= 0) return true;
+    if (d_lora_scratch_ &&
+        static_cast<size_t>(rows) <= lora_scratch_rows_ && rank <= lora_scratch_rank_) {
+        return true;
+    }
+    if (d_lora_scratch_) {
+        cudaFree(d_lora_scratch_);
+        d_lora_scratch_ = nullptr;
+    }
+    const size_t new_rows = std::max<size_t>(static_cast<size_t>(rows), 4096);
+    const int new_rank = std::max(rank, 64);
+    const size_t bytes = new_rows * static_cast<size_t>(new_rank) * sizeof(__nv_bfloat16);
+    if (cudaMalloc(reinterpret_cast<void**>(&d_lora_scratch_), bytes) != cudaSuccess) {
+        d_lora_scratch_ = nullptr;
+        lora_scratch_rows_ = 0;
+        lora_scratch_rank_ = 0;
+        if (err_out) *err_out = "cudaMalloc failed for LoRA side-branch scratch (" + std::to_string(bytes) + " bytes)";
+        return false;
+    }
+    lora_scratch_rows_ = new_rows;
+    lora_scratch_rank_ = new_rank;
+    return true;
+}
+
+bool Krea2DitEngine::apply_lora_branches(
+    const std::vector<LoraBranch>& branches,
+    int rows,
+    const __nv_bfloat16* d_in,
+    __nv_bfloat16* d_out,
+    cudaStream_t stream,
+    std::string* err_out) {
+    for (const LoraBranch& br : branches) {
+        const float scale = br.scale * lora_runtime_scale_;
+        if (std::fabs(scale) < 1e-12f) continue;
+        if (static_cast<size_t>(rows) > lora_scratch_rows_ || br.rank > lora_scratch_rank_) {
+            if (!ensure_lora_scratch(rows, br.rank, err_out)) return false;
+        }
+        // t[rows, rank] = x[rows, in] @ A[rank, in]^T
+        if (!cublas_lt_.gemm_bf16(rows, br.rank, br.in_features,
+                                  d_in, br.d_a, d_lora_scratch_,
+                                  1.0f, 0.0f, nullptr, stream, err_out)) {
+            return false;
+        }
+        // y[rows, out] += scale * t[rows, rank] @ B[out, rank]^T
+        if (!cublas_lt_.gemm_bf16(rows, br.out_features, br.rank,
+                                  d_lora_scratch_, br.d_b, d_out,
+                                  scale, 1.0f, d_out, stream, err_out)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Krea2DitEngine::linear_bf16_in(
     int M,
     const __nv_bfloat16* d_in,
@@ -1339,28 +1520,34 @@ bool Krea2DitEngine::linear_bf16_in(
     __nv_bfloat16* d_out,
     cudaStream_t stream,
     std::string* err_out) {
+    bool ok = false;
     if (w.format == QuantFormat::BF16) {
-        return cublas_lt_.gemm_bf16(
+        ok = cublas_lt_.gemm_bf16(
             M, w.out_features, w.in_features,
             d_in, reinterpret_cast<const __nv_bfloat16*>(w.weight), d_out,
             1.0f, 0.0f, nullptr, stream, err_out);
-    }
-    if (w.format == QuantFormat::FP8_E4M3) {
+    } else if (w.format == QuantFormat::FP8_E4M3) {
         const size_t numel = static_cast<size_t>(w.out_features) * static_cast<size_t>(w.in_features);
         dequant_fp8_e4m3_to_bf16_gpu(
             w.weight, w.weight_scale, d_dequant_scratch, numel, stream);
-        return cublas_lt_.gemm_bf16(
+        ok = cublas_lt_.gemm_bf16(
+            M, w.out_features, w.in_features,
+            d_in, d_dequant_scratch, d_out,
+            1.0f, 0.0f, nullptr, stream, err_out);
+    } else {
+        dequant_nvfp4_to_bf16_gpu(
+            w.weight, w.scale_swizzled, w.weight_scale, d_dequant_scratch,
+            w.out_features, w.in_features, stream, /*swizzled_scales=*/true);
+        ok = cublas_lt_.gemm_bf16(
             M, w.out_features, w.in_features,
             d_in, d_dequant_scratch, d_out,
             1.0f, 0.0f, nullptr, stream, err_out);
     }
-    dequant_nvfp4_to_bf16_gpu(
-        w.weight, w.scale_swizzled, w.weight_scale, d_dequant_scratch,
-        w.out_features, w.in_features, stream, /*swizzled_scales=*/true);
-    return cublas_lt_.gemm_bf16(
-        M, w.out_features, w.in_features,
-        d_in, d_dequant_scratch, d_out,
-        1.0f, 0.0f, nullptr, stream, err_out);
+    if (!ok) return false;
+    if (w.lora && !w.lora->empty()) {
+        return apply_lora_branches(*w.lora, M, d_in, d_out, stream, err_out);
+    }
+    return true;
 }
 
 bool Krea2DitEngine::run_txtfusion_block(
@@ -1445,6 +1632,14 @@ bool Krea2DitEngine::encode_txtfusion(
     const int I = config_.txtfusion_ffn_hidden;  // 6912
     const int H = config_.hidden_size;           // 6144
     const int lw_toks = L_txt * config_.num_text_layers; // L_txt * 12
+
+    if (!lora_branches_.empty()) {
+        int max_rank = 0;
+        for (const auto& kv : lora_branches_) {
+            for (const LoraBranch& br : kv.second) max_rank = std::max(max_rank, br.rank);
+        }
+        if (!ensure_lora_scratch(std::max(L_txt, lw_toks), max_rank, err_out)) return false;
+    }
 
     const size_t dequant_elems = static_cast<size_t>(std::max(D, I)) * static_cast<size_t>(D);
     const size_t need_bytes =
@@ -1739,13 +1934,20 @@ bool Krea2DitEngine::emit_step_kernels(
             w.format != QuantFormat::NVFP4) {
             return linear_bf16_in(L_pad, d_in_bf16, w, ws.d_dequant_w, d_out, stream, err_out);
         }
-        return cublas_lt_.gemm_nvfp4(
-            L_pad, w.out_features, w.in_features,
-            d_in_fp4, d_in_sf,
-            w.weight, w.scale_swizzled,
-            d_out,
-            kActGlobalScale * w.weight_scale,
-            0.0f, nullptr, stream, err_out);
+        if (!cublas_lt_.gemm_nvfp4(
+                L_pad, w.out_features, w.in_features,
+                d_in_fp4, d_in_sf,
+                w.weight, w.scale_swizzled,
+                d_out,
+                kActGlobalScale * w.weight_scale,
+                0.0f, nullptr, stream, err_out)) {
+            return false;
+        }
+        // LoraMode::Side: add the BF16 low-rank branch on the un-quantized activations.
+        if (w.lora && !w.lora->empty()) {
+            return apply_lora_branches(*w.lora, L_pad, d_in_bf16, d_out, stream, err_out);
+        }
+        return true;
     };
 
     auto run_proj_fp8 = [&](const __nv_bfloat16* d_in_bf16,
@@ -1757,11 +1959,17 @@ bool Krea2DitEngine::emit_step_kernels(
             return linear_bf16_in(L_pad, d_in_bf16, w, ws.d_dequant_w, d_out, stream, err_out);
         }
         const float* d_w_scale = reinterpret_cast<const float*>(w.scale_swizzled);
-        return cublas_lt_.gemm_fp8_e4m3(
-            L_pad, w.out_features, w.in_features,
-            d_in_fp8, reinterpret_cast<const __nv_fp8_e4m3*>(w.weight),
-            ws.d_act_scale, d_w_scale,
-            d_out, 1.0f, stream, err_out);
+        if (!cublas_lt_.gemm_fp8_e4m3(
+                L_pad, w.out_features, w.in_features,
+                d_in_fp8, reinterpret_cast<const __nv_fp8_e4m3*>(w.weight),
+                ws.d_act_scale, d_w_scale,
+                d_out, 1.0f, stream, err_out)) {
+            return false;
+        }
+        if (w.lora && !w.lora->empty()) {
+            return apply_lora_branches(*w.lora, L_pad, d_in_bf16, d_out, stream, err_out);
+        }
+        return true;
     };
 
     // 3. N_blocks Single-Stream DiT Blocks (Resident [0..R-1] + Double-Buffered Streamed [R..N-1])
@@ -1776,7 +1984,9 @@ bool Krea2DitEngine::emit_step_kernels(
                 if (!kick_prefetch(slot ^ 1, i + 1)) return false;
             }
             uint8_t* slot_ptr = static_cast<uint8_t*>(streamer_.acquire_for_compute(slot, stream));
-            streamed_blk_view = materialize_block_view(slot_ptr, block_blob_layout_, block_scales_[i]);
+            streamed_blk_view = materialize_block_view(
+                slot_ptr, block_blob_layout_, block_scales_[i],
+                (i < static_cast<int>(block_lora_ptrs_.size())) ? &block_lora_ptrs_[i] : nullptr);
         }
 
         const DeviceBlock& blk = is_streamed ? streamed_blk_view : dev_blocks_[i];
@@ -2086,6 +2296,16 @@ bool Krea2DitEngine::forward_step(
     const size_t arena_need = estimate_activation_arena_bytes(H_lat, W_lat, L_txt);
     if (!ensure_arena(arena_need, err_out)) return false;
 
+    // LoraMode::Side: scratch big enough for this token count (allocated before any CUDA Graph
+    // capture so pointers stay stable). The strength multiplier is set by sample().
+    if (!lora_branches_.empty()) {
+        int max_rank = 0;
+        for (const auto& kv : lora_branches_) {
+            for (const LoraBranch& br : kv.second) max_rank = std::max(max_rank, br.rank);
+        }
+        if (!ensure_lora_scratch(((L_total + 127) / 128) * 128, max_rank, err_out)) return false;
+    }
+
     VramArena::Scope scope(arena_);
     StepWorkspace ws = alloc_step_workspace(L_img, L_pad, fp4_mode == Fp4Mode::MixedRespectMetadata);
 
@@ -2146,6 +2366,17 @@ bool Krea2DitEngine::sample(
 
     const size_t arena_need = estimate_activation_arena_bytes(H_lat, W_lat, max_txt);
     if (!ensure_arena(arena_need, err_out)) return false;
+
+    // LoraMode::Side: per-request strength multiplier + scratch for the padded token count
+    // (allocated before CUDA Graph capture so pointers stay stable).
+    lora_runtime_scale_ = cfg.lora_scale;
+    if (!lora_branches_.empty()) {
+        int max_rank = 0;
+        for (const auto& kv : lora_branches_) {
+            for (const LoraBranch& br : kv.second) max_rank = std::max(max_rank, br.rank);
+        }
+        if (!ensure_lora_scratch(L_pad_max, max_rank, err_out)) return false;
+    }
 
     bool own_stream = false;
     if (stream == nullptr) {

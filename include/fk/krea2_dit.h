@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace fk {
@@ -182,6 +183,7 @@ struct SampleConfig {
     bool use_fp8_attn = false;
     float guidance_scale = 0.0f; // 0.0 = no CFG; > 0.0 = v_cond + guidance_scale * (v_cond - v_uncond)
     float mu = -1.0f;            // < 0 = auto (1.15 for steps <= 12, dynamic mu for steps > 12)
+    float lora_scale = 1.0f;     // runtime multiplier for LoraMode::Side branches (per-request strength)
 };
 
 struct SampleTimings {
@@ -251,7 +253,13 @@ public:
         int max_resident_blocks = -1,
         double* load_ms_out = nullptr,
         std::string* err_out = nullptr,
-        const std::vector<LoraSpec>& loras = {});
+        const std::vector<LoraSpec>& loras = {},
+        LoraMode lora_mode = LoraMode::Merge);
+
+    // Runtime multiplier applied on top of every LoraMode::Side branch scale.
+    void set_lora_scale(float s) noexcept { lora_runtime_scale_ = s; }
+    LoraMode lora_mode() const noexcept { return lora_mode_; }
+    size_t lora_branch_bytes() const noexcept { return lora_branch_bytes_; }
 
     // Backward-compatible wrapper calling load_weights(safetensors_path, budget, -1, load_ms_out, err_out).
     bool load_nvfp4_weights(
@@ -343,6 +351,16 @@ private:
         int in_features = 0;
     };
 
+    // One runtime LoRA side branch: y += scale * B (A x), with A [rank, in] and B [out, rank] in BF16.
+    struct LoraBranch {
+        __nv_bfloat16* d_a = nullptr;
+        __nv_bfloat16* d_b = nullptr;
+        int rank = 0;
+        int out_features = 0;
+        int in_features = 0;
+        float scale = 1.0f; // strength * (alpha / rank)
+    };
+
     // Unified device linear view supporting NVFP4, FP8_E4M3, and BF16 weights.
     struct DeviceLinear {
         QuantFormat format = QuantFormat::NVFP4;
@@ -352,6 +370,19 @@ private:
         int out_features = 0;
         int in_features = 0;
         bool full_precision_matmul = false;
+        const std::vector<LoraBranch>* lora = nullptr; // LoraMode::Side branches (nullptr = none)
+    };
+
+    // Per-block side-branch pointers, indexed like DeviceBlock's linears.
+    struct BlockLoraPtrs {
+        const std::vector<LoraBranch>* attn_wq = nullptr;
+        const std::vector<LoraBranch>* attn_wk = nullptr;
+        const std::vector<LoraBranch>* attn_wv = nullptr;
+        const std::vector<LoraBranch>* attn_gate = nullptr;
+        const std::vector<LoraBranch>* attn_wo = nullptr;
+        const std::vector<LoraBranch>* mlp_gate = nullptr;
+        const std::vector<LoraBranch>* mlp_up = nullptr;
+        const std::vector<LoraBranch>* mlp_down = nullptr;
     };
 
     struct DeviceBlock {
@@ -466,7 +497,8 @@ private:
     static DeviceBlock materialize_block_view(
         uint8_t* blob_base,
         const BlockBlobLayout& layout,
-        const BlockScalarScales& scales) noexcept;
+        const BlockScalarScales& scales,
+        const BlockLoraPtrs* lora = nullptr) noexcept;
 
     void build_default_block_graph(QuantFormat fmt);
     static Krea2BlockDesc make_block_desc(
@@ -487,6 +519,16 @@ private:
         __nv_bfloat16* d_out,
         cudaStream_t stream,
         std::string* err_out);
+
+    // LoraMode::Side: y[rows, out] += scale * (x[rows, in] @ A^T) @ B^T for every stacked branch.
+    bool apply_lora_branches(
+        const std::vector<LoraBranch>& branches,
+        int rows,
+        const __nv_bfloat16* d_in,
+        __nv_bfloat16* d_out,
+        cudaStream_t stream,
+        std::string* err_out);
+    bool ensure_lora_scratch(int rows, int rank, std::string* err_out);
     bool run_txtfusion_block(
         const DeviceBlock& blk,
         __nv_bfloat16* d_x,
@@ -547,6 +589,17 @@ private:
 
     CublasLtEngine cublas_lt_;
     VramArena arena_;
+
+    // LoraMode::Side state: canonical key -> stacked branches, owned device buffers, scratch.
+    LoraMode lora_mode_ = LoraMode::Merge;
+    std::unordered_map<std::string, std::vector<LoraBranch>> lora_branches_;
+    std::vector<void*> lora_allocs_;
+    size_t lora_branch_bytes_ = 0;
+    __nv_bfloat16* d_lora_scratch_ = nullptr;
+    size_t lora_scratch_rows_ = 0;
+    int lora_scratch_rank_ = 0;
+    float lora_runtime_scale_ = 1.0f;
+    std::vector<BlockLoraPtrs> block_lora_ptrs_;
 };
 
 } // namespace fk

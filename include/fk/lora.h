@@ -15,6 +15,16 @@ struct LoraSpec {
     float strength = 1.0f;
 };
 
+// How LoRA deltas reach the model.
+enum class LoraMode : uint8_t {
+    // Fuse deltas into the weights at load time. Exact for BF16, but NVFP4/FP8 weights must be
+    // re-quantized afterwards, which on NVFP4 keeps only ~13% of the delta.
+    Merge = 0,
+    // Keep quantized weights bit-exact and add `scale * B (A x)` as a BF16 side branch at runtime
+    // (~1% extra FLOPs, zero quantization loss, strength can be changed per request).
+    Side = 1,
+};
+
 struct LoraLayerDelta {
     const SafetensorsFile* sf = nullptr;
     const TensorInfo* lora_a = nullptr; // [rank, in_features]

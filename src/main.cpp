@@ -79,6 +79,7 @@ struct CliOptions {
     int vae_tile_overlap = 8;
     bool interactive = false;
     bool serve = false;   // JSON-lines request/response server on stdin/stdout
+    fk::LoraMode lora_mode = fk::LoraMode::Merge; // merge = fuse at load, side = runtime BF16 branch
 };
 
 // One generation request (CLI batch prompt or a single --serve JSON request).
@@ -96,6 +97,7 @@ struct GenRequest {
     bool use_cuda_graph = true;
     bool use_fp8_attn = false;
     int tiled_vae = -1;
+    float lora_scale = 1.0f; // runtime multiplier for --lora-mode side
 };
 
 struct GenResult {
@@ -152,6 +154,8 @@ void print_usage(const char* argv0) {
         "  --model-dir <dir>             Base models directory (default: models)\n"
         "  --dit <path>                  Override DiT safetensors path (NVFP4 / FP8_E4M3 / BF16)\n"
         "  --lora <path>[:<strength>]    Stack LoRA safetensors (repeatable; default strength=1.0)\n"
+        "  --lora-mode <merge|side>      merge = fuse into weights at load (default)\n"
+        "                                side = runtime BF16 branch, quantized weights stay bit-exact\n"
         "  --te <path>                   Override Qwen3-VL FP8 safetensors path\n"
         "  --tokenizer <dir>             Override Qwen3-VL tokenizer directory\n"
         "  --vae <path>                  Override Qwen-Image VAE safetensors path\n"
@@ -269,6 +273,16 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             opt.vae_path = v;
         } else if (a == "-i" || a == "--interactive") {
             opt.interactive = true;
+        } else if (a == "--lora-mode") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            std::string m = v;
+            if (m == "merge") opt.lora_mode = fk::LoraMode::Merge;
+            else if (m == "side") opt.lora_mode = fk::LoraMode::Side;
+            else {
+                std::fprintf(stderr, "Invalid --lora-mode '%s' (expected 'merge' or 'side')\n", v);
+                return false;
+            }
         } else if (a == "--serve") {
             opt.serve = true;
         } else if (!a.empty() && a[0] != '-') {
@@ -434,6 +448,9 @@ int main(int argc, char** argv) {
         std::printf("  Mode: --serve (JSON-lines requests on stdin, replies prefixed with %s)\n",
                     kProtocolPrefix);
     }
+    if (!opt.loras.empty() && opt.lora_mode == fk::LoraMode::Side) {
+        std::printf("  LoRA mode: side-branch (quantized weights untouched, per-request strength)\n");
+    }
     if (!opt.loras.empty()) {
         std::printf("  LoRAs (%zu):", opt.loras.size());
         for (const auto& l : opt.loras) {
@@ -466,7 +483,7 @@ int main(int argc, char** argv) {
         auto t1 = Clock::now();
         budget.refresh();
         double dit_load_ms = 0.0;
-        if (!dit.load_weights(opt.dit_path, &budget, opt.max_resident_blocks, &dit_load_ms, &err, opt.loras)) {
+        if (!dit.load_weights(opt.dit_path, &budget, opt.max_resident_blocks, &dit_load_ms, &err, opt.loras, opt.lora_mode)) {
             std::fprintf(stderr, "Failed to load Krea-2 DiT: %s\n", err.c_str());
             return 1;
         }
@@ -607,7 +624,7 @@ int main(int argc, char** argv) {
         // Stage 2: Krea-2 DiT TextFusion (cached once) + FlowMatch Euler Sampling
         if (use_staged && !dit.is_loaded()) {
             double dit_load_ms = 0.0;
-            if (!dit.load_weights(opt.dit_path, &budget, opt.max_resident_blocks, &dit_load_ms, &err, opt.loras)) {
+            if (!dit.load_weights(opt.dit_path, &budget, opt.max_resident_blocks, &dit_load_ms, &err, opt.loras, opt.lora_mode)) {
                 cudaFree(d_hiddens);
                 return fail("DiT load failed: " + err);
             }
@@ -686,6 +703,8 @@ int main(int argc, char** argv) {
         scfg.use_fp8_attn = req.use_fp8_attn;
         scfg.guidance_scale = req.cfg_scale;
         scfg.mu = req.mu;
+        scfg.lora_scale = req.lora_scale;
+        dit.set_lora_scale(req.lora_scale);
 
         fk::SampleTimings dit_timings{};
         auto t_dit0 = Clock::now();
@@ -817,6 +836,7 @@ int main(int argc, char** argv) {
         req.use_cuda_graph = opt.use_cuda_graph;
         req.use_fp8_attn = opt.use_fp8_attn;
         req.tiled_vae = opt.tiled_vae;
+        req.lora_scale = 1.0f;
         return req;
     };
 
@@ -909,6 +929,7 @@ int main(int argc, char** argv) {
                 bool bv = false;
                 if (req_json.get_bool("tiled_vae", bv)) req.tiled_vae = bv ? 1 : 0;
                 double dv = 0.0;
+                if (req_json.get_double("lora_scale", dv)) req.lora_scale = static_cast<float>(dv);
                 if (req_json.get_double("cfg", dv)) req.cfg_scale = static_cast<float>(dv);
                 if (req_json.get_double("mu", dv)) req.mu = static_cast<float>(dv);
                 if (req_json.get_bool("fp8_attn", bv)) req.use_fp8_attn = bv;
