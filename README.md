@@ -100,7 +100,72 @@ models/
 
 # Krea-2-Raw with CFG and resolution-aware dynamic mu
 .\build\fast-krea.exe --dit models\diffusion_models\krea2_raw_bf16.safetensors --steps 28 --cfg 4.5 -p "your prompt" -o raw.png
+
+# JSON-lines server mode (used by the ComfyUI nodes; models stay resident in VRAM)
+.\build\fast-krea.exe --fp8-attn --serve
 ```
+
+### `--serve` Protocol (JSON-lines)
+
+One JSON object per line on **stdin**; replies are written to **stdout** prefixed with `@@FK@@`
+(everything else on stdout is the human-readable engine log). A `ready` event is emitted once
+the models are loaded:
+
+```jsonc
+// stdin
+{"id": 1, "prompt": "a red fox in snow", "out": "out.png", "width": 1024, "height": 1024, "steps": 8, "seed": 42, "cfg": 0.0, "mu": -1.0, "fp4_mode": "all", "fp8_attn": true, "cuda_graph": true, "tiled_vae": -1}
+// stdout
+@@FK@@{"id":1,"ok":true,"out":"out.png","width":1024,"height":1024,"steps":8,"seed":42,"tokens_in":49,"tokens_out":15,"mu":1.15,"cfg":0.0,"timings_ms":{"te":312.1,"textfusion":20.5,"dit":266.0,"vae":157.9,"total":757.3},"vram_free_gib":1.8}
+```
+
+Optional request fields: `neg_prompt`, `fp4_mode` (`all`|`mixed`), `tiled_vae` (`-1` auto / `0` / `1`),
+and `cmd` (`ping` | `quit`). Load-time settings (model paths, LoRAs, residency) stay CLI flags.
+
+---
+
+## ComfyUI Custom Nodes
+
+`fast-krea` is also a ComfyUI custom node package. The nodes drive the same native executable
+through `--serve`, so the models stay resident in VRAM between prompts (**~2 s** per 1024×1024
+image after the first load, instead of ~14 s of model loading per run).
+
+### Install
+
+```powershell
+git clone https://github.com/LuYanFCP/fast-krea ComfyUI/custom_nodes/fast-krea
+cd ComfyUI/custom_nodes/fast-krea
+cmd /c "`"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`" && cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build"
+```
+
+Restart ComfyUI — no extra Python dependencies (only `torch`, `numpy` and `Pillow`, which ComfyUI
+already ships). The nodes look for `build/fast-krea.exe` inside the plugin folder; override with the
+`FK_EXE` environment variable or the loader's `executable` input.
+
+### Models
+
+Point the loader's `model_dir` at ComfyUI's `models/` folder (the default) and use the standard
+layout — `diffusion_models/`, `text_encoders/` (plus `qwen3vl_tokenizer/`), `vae/`, `loras/` — or
+point it at this repository's own `models/` directory.
+
+### Nodes
+
+| Node | Purpose |
+| :--- | :--- |
+| **Fast Krea 2 Model Loader** | Resolves model paths; residency (`auto` / `resident` / `staged`), `max_resident_blocks`, executable override, optional LoRA stack |
+| **Fast Krea 2 LoRA** / **LoRA Stack** | Pick LoRAs from `models/loras` with strengths and stack up to 6 |
+| **Fast Krea 2 Sampler** | Prompt, negative prompt, size, steps, seed, CFG, mu, FP4 mode, FP8/FP16 attention, CUDA Graph, tiled VAE → `IMAGE` |
+
+### Behaviour Notes
+
+- The loader starts **one resident engine process** and reuses it; changing load-time settings
+  (models, LoRAs, residency, `max_resident_blocks`) restarts it and reloads the weights.
+- LoRAs are merged into the DiT weights at load time (0 ms inference overhead), which is why they
+  are loader inputs rather than sampler inputs.
+- Engine output is echoed to the ComfyUI console; set `FK_LOG=0` to silence it.
+- Environment variables: `FK_EXE` (engine path), `FK_IDLE_TIMEOUT` (release VRAM after N idle
+  seconds, `0` = keep resident), `FK_STARTUP_TIMEOUT`, `FK_REQUEST_TIMEOUT`.
+- On a 16 GB card the resident engine holds ~13.5 GiB of VRAM; use `staged` residency or
+  `max_resident_blocks` when other ComfyUI models share the same GPU.
 
 ---
 
@@ -138,3 +203,6 @@ models/
 - [src/lora.cpp](src/lora.cpp) — Multi-LoRA safetensors parser & GPU weight-space merger
 - [src/safetensors.cpp](src/safetensors.cpp) & [src/memory.cpp](src/memory.cpp) — `mmap` reader, WDDM VRAM budget planner, `VramArena` & `AsyncWeightStreamer`
 - [tests/](tests/) — Verification suites (`test_core`, `test_dit_e2e`, `test_encoder`, `test_vae`, `test_lora`)
+- [src/json_mini.cpp](src/json_mini.cpp) & [include/fk/json_mini.h](include/fk/json_mini.h) — Dependency-free JSON helpers for the `--serve` protocol
+- [__init__.py](__init__.py), [nodes.py](nodes.py), [fk_engine.py](fk_engine.py) — ComfyUI custom nodes and the resident-engine process manager
+- [tools/](tools/) — Python smoke tests for the `--serve` protocol and the ComfyUI nodes

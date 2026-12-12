@@ -1,0 +1,18 @@
+[project]
+name = "fast-krea"
+description = "Native C++20/CUDA Krea-2 inference engine as ComfyUI nodes (NVFP4 Tensor Cores, PTX FlashAttention-2, resident models)"
+version = "0.1.0"
+readme = "README.md"
+requires-python = ">=3.10"
+# No extra Python dependencies: the nodes only use torch / numpy / Pillow, which
+# ComfyUI already provides. The native engine (build/fast-krea.exe) must be built
+# from source with CMake + CUDA — see README.md.
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/LuYanFCP/fast-krea"
+
+[tool.comfy]
+# Fill in your Comfy Registry publisher id before publishing to the registry.
+PublisherId = ""
+DisplayName = "fast-krea"

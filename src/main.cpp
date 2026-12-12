@@ -1,3 +1,4 @@
+#include "fk/json_mini.h"
 #include "fk/krea2_dit.h"
 #include "fk/lora.h"
 #include "fk/memory.h"
@@ -33,12 +34,22 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Protocol lines emitted by --serve are prefixed with this sentinel so that the
+// human-readable engine log (also on stdout) can be told apart from JSON replies.
+constexpr const char* kProtocolPrefix = "@@FK@@";
+constexpr const char* kEngineVersion = "0.1.0";
+
 double elapsed_ms(Clock::time_point t0, Clock::time_point t1) {
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
 int round_up(int val, int mult) {
     return ((val + mult - 1) / mult) * mult;
+}
+
+void emit_protocol(const std::string& json) {
+    std::printf("%s%s\n", kProtocolPrefix, json.c_str());
+    std::fflush(stdout);
 }
 
 struct CliOptions {
@@ -67,7 +78,50 @@ struct CliOptions {
     int vae_tile_size = 64;
     int vae_tile_overlap = 8;
     bool interactive = false;
+    bool serve = false;   // JSON-lines request/response server on stdin/stdout
 };
+
+// One generation request (CLI batch prompt or a single --serve JSON request).
+struct GenRequest {
+    std::string prompt;
+    std::string neg_prompt;
+    std::string out_png;
+    uint64_t seed = 42;
+    int width = 1024;
+    int height = 1024;
+    int steps = 8;
+    float cfg_scale = 0.0f;
+    float mu = -1.0f;
+    fk::Fp4Mode fp4_mode = fk::Fp4Mode::AllFp4;
+    bool use_cuda_graph = true;
+    bool use_fp8_attn = false;
+    int tiled_vae = -1;
+};
+
+struct GenResult {
+    bool ok = false;
+    std::string error;
+    int width = 0;
+    int height = 0;
+    int steps = 0;
+    uint64_t seed = 0;
+    int tokens_in = 0;
+    int tokens_out = 0;
+    double effective_mu = 0.0;
+    double guidance = 0.0;
+    double te_ms = 0.0;
+    double textfusion_ms = 0.0;
+    double dit_ms = 0.0;
+    double vae_ms = 0.0;
+    double total_ms = 0.0;
+    double vram_free_gib = 0.0;
+};
+
+double vram_free_gib() {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0.0;
+    return static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0);
+}
 
 void print_usage(const char* argv0) {
     std::printf(
@@ -102,6 +156,8 @@ void print_usage(const char* argv0) {
         "  --tokenizer <dir>             Override Qwen3-VL tokenizer directory\n"
         "  --vae <path>                  Override Qwen-Image VAE safetensors path\n"
         "  -i, --interactive             Keep models loaded and read prompts from stdin\n"
+        "  --serve                       Keep models loaded and serve JSON-lines requests on stdin\n"
+        "                                (one JSON object per line; replies prefixed with @@FK@@)\n"
         "  -h, --help                    Show this help\n",
         argv0);
 }
@@ -213,6 +269,8 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             opt.vae_path = v;
         } else if (a == "-i" || a == "--interactive") {
             opt.interactive = true;
+        } else if (a == "--serve") {
+            opt.serve = true;
         } else if (!a.empty() && a[0] != '-') {
             opt.prompts.push_back(a);
         } else {
@@ -235,8 +293,8 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         opt.vae_path = (fs::path(opt.model_dir) / "vae" / "qwen_image_vae.safetensors").string();
     }
 
-    if (opt.prompts.empty() && !opt.interactive) {
-        std::fprintf(stderr, "Error: provide at least one --prompt or use --interactive.\n");
+    if (opt.prompts.empty() && !opt.interactive && !opt.serve) {
+        std::fprintf(stderr, "Error: provide at least one --prompt, or use --interactive / --serve.\n");
         print_usage(argv[0]);
         return false;
     }
@@ -272,7 +330,8 @@ void print_vram(const char* tag) {
         double used_g = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0 * 1024.0);
         double total_g = static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0);
         std::printf("[VRAM %-14s] %.2f / %.2f GiB used (%.2f GiB free)\n",
-                    tag, used_g, total_g, static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0));
+                    tag, used_g, total_g,
+                    static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0));
     }
 }
 
@@ -288,6 +347,12 @@ std::string format_dit_residency(const fk::Krea2DitEngine& dit) {
                       R, total, S, total,
                       static_cast<double>(dit.pinned_host_bytes()) / (1024.0 * 1024.0 * 1024.0));
     }
+    return std::string(buf);
+}
+
+std::string format_double(double v, int precision = 3) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.*f", precision, v);
     return std::string(buf);
 }
 
@@ -310,9 +375,9 @@ int main(int argc, char** argv) {
                 WideCharToMultiByte(CP_UTF8, 0, w_argv[i], -1, s.data(), bytes, nullptr, nullptr);
             }
             utf8_storage.push_back(std::move(s));
+            utf8_argv.push_back(utf8_storage.back().data());
         }
         LocalFree(w_argv);
-        for (auto& s : utf8_storage) utf8_argv.push_back(s.data());
         argc = w_argc;
         argv = utf8_argv.data();
     }
@@ -342,14 +407,12 @@ int main(int argc, char** argv) {
     const bool use_staged = (opt.staged_mode == 1) ||
                             (opt.staged_mode < 0 &&
                              (budget.usable_bytes() < resident_threshold || detected_fmt != fk::QuantFormat::NVFP4));
-    const bool use_tiled_vae = (opt.tiled_vae == 1) ||
-                               (opt.tiled_vae < 0 && (use_staged || opt.width * opt.height > 1024 * 1024));
 
-    const int H_lat = opt.height / 8;
-    const int W_lat = opt.width / 8;
-    const int L_img = (H_lat / 2) * (W_lat / 2);
+    const int H_lat_def = opt.height / 8;
+    const int W_lat_def = opt.width / 8;
+    const int L_img_def = (H_lat_def / 2) * (W_lat_def / 2);
     const float preview_mu = (opt.mu >= 0.0f) ? opt.mu
-                                              : ((opt.steps <= 12) ? 1.15f : fk::compute_dynamic_mu(L_img));
+                                              : ((opt.steps <= 12) ? 1.15f : fk::compute_dynamic_mu(L_img_def));
 
     std::printf("================================================================\n");
     std::printf("  fast-krea — Native CUDA Krea-2 Engine\n");
@@ -362,10 +425,15 @@ int main(int argc, char** argv) {
                 use_staged ? "Staged (TE->DiT->VAE)" : "All-Loaded (Zero Swap)",
                 fk::fp4_mode_name(opt.fp4_mode),
                 opt.use_fp8_attn ? "FP8-E4M3" : "FP16-MMA");
-    std::printf("  Resolution: %dx%d | Steps: %d | mu: %.4f | CFG: %.2f | Seed: %llu | VAE: %s\n",
-                opt.width, opt.height, opt.steps, preview_mu, opt.cfg_scale,
-                static_cast<unsigned long long>(opt.seed),
-                use_tiled_vae ? "Tiled" : "Untiled");
+    if (!opt.serve) {
+        std::printf("  Resolution: %dx%d | Steps: %d | mu: %.4f | CFG: %.2f | Seed: %llu | VAE: %s\n",
+                    opt.width, opt.height, opt.steps, preview_mu, opt.cfg_scale,
+                    static_cast<unsigned long long>(opt.seed),
+                    opt.tiled_vae == 1 ? "Tiled" : (opt.tiled_vae == 0 ? "Untiled" : "Auto"));
+    } else {
+        std::printf("  Mode: --serve (JSON-lines requests on stdin, replies prefixed with %s)\n",
+                    kProtocolPrefix);
+    }
     if (!opt.loras.empty()) {
         std::printf("  LoRAs (%zu):", opt.loras.size());
         for (const auto& l : opt.loras) {
@@ -415,7 +483,7 @@ int main(int argc, char** argv) {
                     static_cast<double>(dit.loaded_vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
                     format_dit_residency(dit).c_str(),
                     elapsed_ms(t2, t3),
-                    static_cast<double>(vae.weight_vram_bytes()) / (1024.0 * 1024.0),
+                    static_cast<double>(vae.weight_vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
                     elapsed_ms(t_startup0, t3) / 1000.0);
         print_vram("AllLoaded");
     }
@@ -426,38 +494,67 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const size_t latent_numel = static_cast<size_t>(16) * H_lat * W_lat;
-
-    // Negative prompt cache (encoded ONCE across all prompts when --cfg > 0)
-    const bool use_cfg = (opt.cfg_scale > 0.0f);
+    // Negative prompt cache (encoded once per distinct negative prompt when --cfg > 0)
     std::vector<__nv_bfloat16> h_neg_hiddens_cache;
+    std::string cached_neg_prompt;
     int cached_L_neg_out = 0;
-    __nv_bfloat16* d_persistent_uncond_ctx = nullptr; // Reused across prompts when !use_staged
+    __nv_bfloat16* d_persistent_uncond_ctx = nullptr; // Reused across requests when !use_staged
 
-    auto run_one = [&](const std::string& prompt, const std::string& out_png, uint64_t seed) -> bool {
+    auto run_one = [&](const GenRequest& req, GenResult& res) -> bool {
         auto t_e2e0 = Clock::now();
-        std::printf("\n--- Generating: \"%s\" -> %s (seed=%llu) ---\n",
-                    prompt.c_str(), out_png.c_str(), static_cast<unsigned long long>(seed));
+        res = GenResult{};
+        res.width = req.width;
+        res.height = req.height;
+        res.steps = req.steps;
+        res.seed = req.seed;
+        err.clear();
 
-        // Tokenize positive prompt (and negative prompt if needed for first time)
-        auto tokens = tokenizer.encode_krea2_prompt(prompt);
+        std::printf("\n--- Generating: \"%s\" -> %s (seed=%llu) ---\n",
+                    req.prompt.c_str(), req.out_png.c_str(), static_cast<unsigned long long>(req.seed));
+
+        auto fail = [&](const std::string& msg) -> bool {
+            res.error = msg;
+            std::fprintf(stderr, "%s\n", msg.c_str());
+            return false;
+        };
+
+        const int H_lat = req.height / 8;
+        const int W_lat = req.width / 8;
+        const size_t latent_numel = static_cast<size_t>(16) * H_lat * W_lat;
+        const bool use_cfg = (req.cfg_scale > 0.0f);
+        const bool use_tiled_vae = (req.tiled_vae == 1) ||
+                                   (req.tiled_vae < 0 &&
+                                    (use_staged || static_cast<long long>(req.width) * req.height > 1024 * 1024));
+
+        // Invalidate the cached uncond context when the negative prompt changes.
+        if (use_cfg && req.neg_prompt != cached_neg_prompt) {
+            h_neg_hiddens_cache.clear();
+            h_neg_hiddens_cache.shrink_to_fit();
+            if (d_persistent_uncond_ctx) {
+                cudaFree(d_persistent_uncond_ctx);
+                d_persistent_uncond_ctx = nullptr;
+            }
+            cached_L_neg_out = 0;
+            cached_neg_prompt = req.neg_prompt;
+        }
+
+        // Tokenize positive prompt (and negative prompt if needed for the first time)
+        auto tokens = tokenizer.encode_krea2_prompt(req.prompt);
         int L_in = static_cast<int>(tokens.size());
         int L_out = L_in - fk::Qwen3Tokenizer::kPrefixDropTokens;
         if (L_out <= 0) {
-            std::fprintf(stderr, "Error: tokenized prompt too short (%d tokens)\n", L_in);
-            return false;
+            return fail("Error: tokenized prompt too short (" + std::to_string(L_in) + " tokens)");
         }
 
         std::vector<int32_t> neg_tokens;
         int L_neg_in = 0;
         const bool need_te_neg = use_cfg && h_neg_hiddens_cache.empty() && (d_persistent_uncond_ctx == nullptr);
         if (need_te_neg) {
-            neg_tokens = tokenizer.encode_krea2_prompt(opt.neg_prompt);
+            neg_tokens = tokenizer.encode_krea2_prompt(req.neg_prompt);
             L_neg_in = static_cast<int>(neg_tokens.size());
             cached_L_neg_out = L_neg_in - fk::Qwen3Tokenizer::kPrefixDropTokens;
             if (cached_L_neg_out <= 0) {
-                std::fprintf(stderr, "Error: tokenized negative prompt too short (%d tokens)\n", L_neg_in);
-                return false;
+                return fail("Error: tokenized negative prompt too short (" + std::to_string(L_neg_in) + " tokens)");
             }
         }
 
@@ -465,38 +562,33 @@ int main(int argc, char** argv) {
         if (use_staged && !te.is_loaded()) {
             const int max_te_len = std::max({L_in, L_neg_in, 64});
             if (!te.load(opt.te_path, max_te_len, &err)) {
-                std::fprintf(stderr, "TE load failed: %s\n", err.c_str());
-                return false;
+                return fail("TE load failed: " + err);
             }
         }
         size_t hiddens_bytes = te.output_bytes(L_in, fk::Qwen3Tokenizer::kPrefixDropTokens);
         __nv_bfloat16* d_hiddens = nullptr;
         if (cudaMalloc(&d_hiddens, hiddens_bytes) != cudaSuccess) {
-            std::fprintf(stderr, "cudaMalloc failed for TE hiddens (%zu bytes)\n", hiddens_bytes);
-            return false;
+            return fail("cudaMalloc failed for TE hiddens (" + std::to_string(hiddens_bytes) + " bytes)");
         }
 
         fk::TextEncodeResult te_res{};
         auto t_te0 = Clock::now();
         if (!te.encode_tokens(tokens, d_hiddens, fk::Qwen3Tokenizer::kPrefixDropTokens, stream, &te_res, &err)) {
-            std::fprintf(stderr, "TE encode failed: %s\n", err.c_str());
             cudaFree(d_hiddens);
-            return false;
+            return fail("TE encode failed: " + err);
         }
         if (need_te_neg) {
             size_t neg_bytes = te.output_bytes(L_neg_in, fk::Qwen3Tokenizer::kPrefixDropTokens);
             __nv_bfloat16* d_neg_hid = nullptr;
             if (cudaMalloc(&d_neg_hid, neg_bytes) != cudaSuccess) {
-                std::fprintf(stderr, "cudaMalloc failed for negative TE hiddens\n");
                 cudaFree(d_hiddens);
-                return false;
+                return fail("cudaMalloc failed for negative TE hiddens");
             }
             fk::TextEncodeResult neg_res{};
             if (!te.encode_tokens(neg_tokens, d_neg_hid, fk::Qwen3Tokenizer::kPrefixDropTokens, stream, &neg_res, &err)) {
-                std::fprintf(stderr, "TE negative encode failed: %s\n", err.c_str());
                 cudaFree(d_neg_hid);
                 cudaFree(d_hiddens);
-                return false;
+                return fail("TE negative encode failed: " + err);
             }
             h_neg_hiddens_cache.resize(neg_bytes / sizeof(__nv_bfloat16));
             cudaMemcpyAsync(h_neg_hiddens_cache.data(), d_neg_hid, neg_bytes, cudaMemcpyDeviceToHost, stream);
@@ -516,9 +608,8 @@ int main(int argc, char** argv) {
         if (use_staged && !dit.is_loaded()) {
             double dit_load_ms = 0.0;
             if (!dit.load_weights(opt.dit_path, &budget, opt.max_resident_blocks, &dit_load_ms, &err, opt.loras)) {
-                std::fprintf(stderr, "DiT load failed: %s\n", err.c_str());
                 cudaFree(d_hiddens);
-                return false;
+                return fail("DiT load failed: " + err);
             }
             std::printf("  [Staged] Loaded DiT [%s] in %.0f ms (%s)\n",
                         fk::quant_format_name(dit.loaded_format()),
@@ -529,9 +620,8 @@ int main(int argc, char** argv) {
         __nv_bfloat16* d_ctx = nullptr;
         size_t ctx_bytes = static_cast<size_t>(L_out) * dit.config().hidden_size * sizeof(__nv_bfloat16);
         if (cudaMalloc(&d_ctx, ctx_bytes) != cudaSuccess) {
-            std::fprintf(stderr, "cudaMalloc failed for cached ctx\n");
             cudaFree(d_hiddens);
-            return false;
+            return fail("cudaMalloc failed for cached ctx");
         }
 
         __nv_bfloat16* d_uncond_ctx = d_persistent_uncond_ctx;
@@ -539,10 +629,9 @@ int main(int argc, char** argv) {
 
         auto t_tf0 = Clock::now();
         if (!dit.encode_txtfusion(d_hiddens, L_out, d_ctx, stream, &err)) {
-            std::fprintf(stderr, "TextFusion failed: %s\n", err.c_str());
             cudaFree(d_ctx);
             cudaFree(d_hiddens);
-            return false;
+            return fail("TextFusion failed: " + err);
         }
         if (use_cfg && d_uncond_ctx == nullptr) {
             const size_t neg_hid_bytes = h_neg_hiddens_cache.size() * sizeof(__nv_bfloat16);
@@ -555,17 +644,15 @@ int main(int argc, char** argv) {
                 if (d_uncond_ctx) cudaFree(d_uncond_ctx);
                 cudaFree(d_ctx);
                 cudaFree(d_hiddens);
-                std::fprintf(stderr, "cudaMalloc failed for negative TextFusion ctx\n");
-                return false;
+                return fail("cudaMalloc failed for negative TextFusion ctx");
             }
             cudaMemcpyAsync(d_neg_hid, h_neg_hiddens_cache.data(), neg_hid_bytes, cudaMemcpyHostToDevice, stream);
             if (!dit.encode_txtfusion(d_neg_hid, cached_L_neg_out, d_uncond_ctx, stream, &err)) {
-                std::fprintf(stderr, "Negative TextFusion failed: %s\n", err.c_str());
                 cudaFree(d_neg_hid);
                 cudaFree(d_uncond_ctx);
                 cudaFree(d_ctx);
                 cudaFree(d_hiddens);
-                return false;
+                return fail("Negative TextFusion failed: " + err);
             }
             cudaStreamSynchronize(stream);
             cudaFree(d_neg_hid);
@@ -583,23 +670,22 @@ int main(int argc, char** argv) {
 
         // Init seeded Gaussian noise latent [16, H_lat, W_lat]
         std::vector<float> h_latent;
-        generate_gaussian_latent(h_latent, 16, H_lat, W_lat, seed);
+        generate_gaussian_latent(h_latent, 16, H_lat, W_lat, req.seed);
         float* d_latent = nullptr;
         if (cudaMalloc(&d_latent, latent_numel * sizeof(float)) != cudaSuccess) {
-            std::fprintf(stderr, "cudaMalloc failed for latent\n");
             if (free_uncond_after && d_uncond_ctx) cudaFree(d_uncond_ctx);
             cudaFree(d_ctx);
-            return false;
+            return fail("cudaMalloc failed for latent");
         }
         cudaMemcpyAsync(d_latent, h_latent.data(), latent_numel * sizeof(float), cudaMemcpyHostToDevice, stream);
 
         fk::SampleConfig scfg{};
-        scfg.num_steps = opt.steps;
-        scfg.fp4_mode = opt.fp4_mode;
-        scfg.use_cuda_graph = opt.use_cuda_graph;
-        scfg.use_fp8_attn = opt.use_fp8_attn;
-        scfg.guidance_scale = opt.cfg_scale;
-        scfg.mu = opt.mu;
+        scfg.num_steps = req.steps;
+        scfg.fp4_mode = req.fp4_mode;
+        scfg.use_cuda_graph = req.use_cuda_graph;
+        scfg.use_fp8_attn = req.use_fp8_attn;
+        scfg.guidance_scale = req.cfg_scale;
+        scfg.mu = req.mu;
 
         fk::SampleTimings dit_timings{};
         auto t_dit0 = Clock::now();
@@ -615,11 +701,10 @@ int main(int argc, char** argv) {
                 &dit_timings,
                 stream,
                 &err)) {
-            std::fprintf(stderr, "DiT sampling failed: %s\n", err.c_str());
             cudaFree(d_latent);
             if (free_uncond_after && d_uncond_ctx) cudaFree(d_uncond_ctx);
             cudaFree(d_ctx);
-            return false;
+            return fail("DiT sampling failed: " + err);
         }
         cudaStreamSynchronize(stream);
         double dit_ms = elapsed_ms(t_dit0, Clock::now());
@@ -653,8 +738,7 @@ int main(int argc, char** argv) {
         // Stage 3: Qwen-Image Tiled/Untiled VAE Decode + PNG
         if (use_staged && !vae.is_loaded()) {
             if (!vae.load(opt.vae_path, &err)) {
-                std::fprintf(stderr, "VAE load failed: %s\n", err.c_str());
-                return false;
+                return fail("VAE load failed: " + err);
             }
         }
 
@@ -666,9 +750,8 @@ int main(int argc, char** argv) {
 
         fk::QwenVaeDecodeStats vae_stats{};
         auto t_vae0 = Clock::now();
-        if (!vae.decode_to_png(h_latent.data(), H_lat, W_lat, out_png, vae_cfg, &vae_stats, &err)) {
-            std::fprintf(stderr, "VAE decode/PNG failed: %s\n", err.c_str());
-            return false;
+        if (!vae.decode_to_png(h_latent.data(), H_lat, W_lat, req.out_png, vae_cfg, &vae_stats, &err)) {
+            return fail("VAE decode/PNG failed: " + err);
         }
         double vae_png_ms = elapsed_ms(t_vae0, Clock::now());
 
@@ -686,7 +769,7 @@ int main(int argc, char** argv) {
         std::printf("    Qwen3-VL FP8 TextEncode : %7.1f ms\n", te_ms);
         std::printf("    Krea-2 TextFusion       : %7.1f ms\n", tf_ms);
         std::printf("    Krea-2 DiT (%d steps)    : %7.1f ms (step0=%.1f ms, steady=%.1f ms/step)\n",
-                    opt.steps, dit_ms, dit_timings.step0_ms, dit_timings.graph_step_ms);
+                    req.steps, dit_ms, dit_timings.step0_ms, dit_timings.graph_step_ms);
         if (dit_timings.num_streamed_blocks > 0) {
             const double h2d_gib = static_cast<double>(dit_timings.streamed_h2d_bytes) / (1024.0 * 1024.0 * 1024.0);
             const double bw_gibs = (dit_timings.streamed_h2d_ms > 0.0)
@@ -704,13 +787,44 @@ int main(int argc, char** argv) {
         std::printf("    ----------------------------------------\n");
         std::printf("    TOTAL END-TO-END        : %7.1f ms (%.2f s)\n", total_ms, total_ms / 1000.0);
         print_vram("AfterGen");
+
+        res.ok = true;
+        res.tokens_in = L_in;
+        res.tokens_out = L_out;
+        res.effective_mu = dit_timings.effective_mu;
+        res.guidance = dit_timings.guidance_scale;
+        res.te_ms = te_ms;
+        res.textfusion_ms = tf_ms;
+        res.dit_ms = dit_ms;
+        res.vae_ms = vae_png_ms;
+        res.total_ms = total_ms;
+        res.vram_free_gib = vram_free_gib();
         return true;
+    };
+
+    auto request_from_cli = [&](const std::string& prompt, const std::string& out_png, uint64_t seed) {
+        GenRequest req;
+        req.prompt = prompt;
+        req.neg_prompt = opt.neg_prompt;
+        req.out_png = out_png;
+        req.seed = seed;
+        req.width = opt.width;
+        req.height = opt.height;
+        req.steps = opt.steps;
+        req.cfg_scale = opt.cfg_scale;
+        req.mu = opt.mu;
+        req.fp4_mode = opt.fp4_mode;
+        req.use_cuda_graph = opt.use_cuda_graph;
+        req.use_fp8_attn = opt.use_fp8_attn;
+        req.tiled_vae = opt.tiled_vae;
+        return req;
     };
 
     int exit_code = 0;
     for (size_t i = 0; i < opt.prompts.size(); ++i) {
         std::string out = indexed_output_path(opt.output_path, i, opt.prompts.size());
-        if (!run_one(opt.prompts[i], out, opt.seed + i)) {
+        GenResult res;
+        if (!run_one(request_from_cli(opt.prompts[i], out, opt.seed + i), res)) {
             exit_code = 1;
             break;
         }
@@ -725,8 +839,124 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             if (!std::getline(std::cin, line) || line.empty()) break;
             std::string out = indexed_output_path(opt.output_path, idx, idx + 2);
-            run_one(line, out, opt.seed + idx);
+            GenResult res;
+            run_one(request_from_cli(line, out, opt.seed + idx), res);
             ++idx;
+        }
+    }
+
+    if (opt.serve && exit_code == 0) {
+        {
+            std::string ready = "{\"event\":\"ready\",\"version\":\"" + std::string(kEngineVersion) +
+                                "\",\"gpu\":\"" + fk::json_escape(prop.name) + "\"" +
+                                ",\"sm\":\"" + std::to_string(prop.major) + "." + std::to_string(prop.minor) + "\"" +
+                                ",\"format\":\"" + fk::json_escape(fk::quant_format_name(detected_fmt)) + "\"" +
+                                ",\"staged\":" + (use_staged ? "true" : "false");
+            if (!use_staged) {
+                ready += ",\"resident_blocks\":" + std::to_string(dit.num_resident_blocks());
+                ready += ",\"streamed_blocks\":" + std::to_string(dit.num_streamed_blocks());
+            }
+            ready += ",\"vram_free_gib\":" + format_double(vram_free_gib(), 2) + "}";
+            emit_protocol(ready);
+        }
+
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+
+            fk::JsonObject req_json;
+            std::string perr;
+            if (!req_json.parse(line, &perr)) {
+                emit_protocol("{\"id\":null,\"ok\":false,\"error\":\"invalid JSON request: " +
+                              fk::json_escape(perr) + "\"}");
+                continue;
+            }
+            const std::string id_raw = req_json.raw("id");
+
+            std::string cmd = "generate";
+            req_json.get_string("cmd", cmd);
+            if (cmd == "quit") {
+                emit_protocol("{\"id\":" + id_raw + ",\"ok\":true,\"bye\":true}");
+                break;
+            }
+            if (cmd == "ping") {
+                emit_protocol("{\"id\":" + id_raw + ",\"ok\":true,\"pong\":true}");
+                continue;
+            }
+            if (cmd != "generate") {
+                emit_protocol("{\"id\":" + id_raw + ",\"ok\":false,\"error\":\"unknown cmd '" +
+                              fk::json_escape(cmd) + "'\"}");
+                continue;
+            }
+
+            GenRequest req = request_from_cli(std::string(), std::string(), opt.seed);
+            std::string verr;
+            if (!req_json.get_string("prompt", req.prompt) || req.prompt.empty()) {
+                verr = "\"prompt\" must be a non-empty string";
+            } else if (!req_json.get_string("out", req.out_png) || req.out_png.empty()) {
+                verr = "\"out\" must be a non-empty output PNG path";
+            }
+            if (verr.empty()) req_json.get_string("neg_prompt", req.neg_prompt);
+            if (verr.empty()) {
+                unsigned long long seed = 0;
+                if (req_json.get_uint("seed", seed)) req.seed = static_cast<uint64_t>(seed);
+                long long iv = 0;
+                if (req_json.get_int("width", iv)) req.width = static_cast<int>(iv);
+                if (req_json.get_int("height", iv)) req.height = static_cast<int>(iv);
+                if (req_json.get_int("steps", iv)) req.steps = static_cast<int>(iv);
+                if (req_json.get_int("tiled_vae", iv)) req.tiled_vae = static_cast<int>(iv);
+                bool bv = false;
+                if (req_json.get_bool("tiled_vae", bv)) req.tiled_vae = bv ? 1 : 0;
+                double dv = 0.0;
+                if (req_json.get_double("cfg", dv)) req.cfg_scale = static_cast<float>(dv);
+                if (req_json.get_double("mu", dv)) req.mu = static_cast<float>(dv);
+                if (req_json.get_bool("fp8_attn", bv)) req.use_fp8_attn = bv;
+                if (req_json.get_bool("cuda_graph", bv)) req.use_cuda_graph = bv;
+                std::string mode;
+                if (req_json.get_string("fp4_mode", mode)) {
+                    if (mode == "all") req.fp4_mode = fk::Fp4Mode::AllFp4;
+                    else if (mode == "mixed") req.fp4_mode = fk::Fp4Mode::MixedRespectMetadata;
+                    else verr = "invalid \"fp4_mode\" (expected \"all\" or \"mixed\")";
+                }
+            }
+            if (verr.empty() && (req.width < 64 || req.height < 64 || req.steps < 1)) {
+                verr = "invalid dimensions or steps (min 64x64, steps >= 1)";
+            }
+            if (verr.empty() && req.cfg_scale < 0.0f) {
+                verr = "\"cfg\" must be >= 0";
+            }
+            if (!verr.empty()) {
+                emit_protocol("{\"id\":" + id_raw + ",\"ok\":false,\"error\":\"" + fk::json_escape(verr) + "\"}");
+                continue;
+            }
+            req.width = round_up(req.width, 16);
+            req.height = round_up(req.height, 16);
+
+            GenResult res;
+            const bool ok = run_one(req, res);
+            std::string reply = "{\"id\":" + id_raw + ",\"ok\":" + (ok ? "true" : "false");
+            if (ok) {
+                reply += ",\"out\":\"" + fk::json_escape(req.out_png) + "\"";
+                reply += ",\"width\":" + std::to_string(res.width);
+                reply += ",\"height\":" + std::to_string(res.height);
+                reply += ",\"steps\":" + std::to_string(res.steps);
+                reply += ",\"seed\":" + std::to_string(res.seed);
+                reply += ",\"tokens_in\":" + std::to_string(res.tokens_in);
+                reply += ",\"tokens_out\":" + std::to_string(res.tokens_out);
+                reply += ",\"mu\":" + format_double(res.effective_mu, 4);
+                reply += ",\"cfg\":" + format_double(res.guidance, 3);
+                reply += ",\"timings_ms\":{\"te\":" + format_double(res.te_ms, 1) +
+                         ",\"textfusion\":" + format_double(res.textfusion_ms, 1) +
+                         ",\"dit\":" + format_double(res.dit_ms, 1) +
+                         ",\"vae\":" + format_double(res.vae_ms, 1) +
+                         ",\"total\":" + format_double(res.total_ms, 1) + "}";
+                reply += ",\"vram_free_gib\":" + format_double(res.vram_free_gib, 2);
+            } else {
+                reply += ",\"error\":\"" + fk::json_escape(res.error) + "\"";
+            }
+            reply += "}";
+            emit_protocol(reply);
         }
     }
 

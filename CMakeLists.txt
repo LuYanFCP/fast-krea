@@ -65,6 +65,7 @@ endif()
 
 add_library(fast_krea_core STATIC
     src/safetensors.cpp
+    src/json_mini.cpp
     src/lora.cpp
     src/memory.cpp
     src/cuda_ops.cu

@@ -100,7 +100,65 @@ models/
 
 # 6. Krea-2-Raw 开启 CFG 与分辨率自适应动态 mu
 .\build\fast-krea.exe --dit models\diffusion_models\krea2_raw_bf16.safetensors --steps 28 --cfg 4.5 -p "your prompt" -o raw.png
+
+# 7. JSON-lines 服务模式（ComfyUI 插件使用；模型常驻显存）
+.\build\fast-krea.exe --fp8-attn --serve
 ```
+
+### `--serve` 协议（JSON-lines）
+
+**stdin** 每行一个 JSON 对象；**stdout** 中的应答行以 `@@FK@@` 前缀标识（其余内容仍为可读的引擎日志）。
+模型加载完成后会先推送一条 `ready` 事件：
+
+```jsonc
+// stdin
+{"id": 1, "prompt": "a red fox in snow", "out": "out.png", "width": 1024, "height": 1024, "steps": 8, "seed": 42, "cfg": 0.0, "mu": -1.0, "fp4_mode": "all", "fp8_attn": true, "cuda_graph": true, "tiled_vae": -1}
+// stdout
+@@FK@@{"id":1,"ok":true,"out":"out.png","width":1024,"height":1024,"steps":8,"seed":42,"tokens_in":49,"tokens_out":15,"mu":1.15,"cfg":0.0,"timings_ms":{"te":312.1,"textfusion":20.5,"dit":266.0,"vae":157.9,"total":757.3},"vram_free_gib":1.8}
+```
+
+可选字段：`neg_prompt`、`fp4_mode`（`all`|`mixed`）、`tiled_vae`（`-1` 自动 / `0` / `1`）、`cmd`（`ping` | `quit`）。
+模型路径、LoRA、驻留策略等**加载期参数**仍通过命令行传入。
+
+---
+
+## ComfyUI 插件
+
+`fast-krea` 同时是一个 ComfyUI 自定义节点包：节点通过 `--serve` 驱动同一个原生可执行文件，
+模型在多次提示词之间**常驻显存**（首次加载后每张 1024×1024 约 **2 秒**，而不再是每次 ~14 秒的重新加载）。
+
+### 安装
+
+```powershell
+git clone https://github.com/LuYanFCP/fast-krea ComfyUI/custom_nodes/fast-krea
+cd ComfyUI/custom_nodes/fast-krea
+cmd /c "`"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`" && cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build"
+```
+
+重启 ComfyUI 即可，无需额外 Python 依赖（只用 ComfyUI 自带的 `torch`、`numpy`、`Pillow`）。
+节点默认在插件目录下查找 `build/fast-krea.exe`，也可用环境变量 `FK_EXE` 或 Loader 节点的 `executable` 输入覆盖。
+
+### 模型放置
+
+将 Loader 节点的 `model_dir` 指向 ComfyUI 的 `models/` 目录（默认值），按标准结构放置：
+`diffusion_models/`、`text_encoders/`（含 `qwen3vl_tokenizer/`）、`vae/`、`loras/`；
+也可以直接指向本仓库自带的 `models/` 目录。
+
+### 节点说明
+
+| 节点 | 作用 |
+| :--- | :--- |
+| **Fast Krea 2 Model Loader** | 解析模型路径；驻留策略（`auto` / `resident` / `staged`）、`max_resident_blocks`、可执行文件路径、可选 LoRA 栈 |
+| **Fast Krea 2 LoRA** / **LoRA Stack** | 从 `models/loras` 选择 LoRA 并设置强度，最多堆叠 6 个 |
+| **Fast Krea 2 Sampler** | 提示词、负面提示词、尺寸、步数、seed、CFG、mu、FP4 模式、FP8/FP16 注意力、CUDA Graph、Tiled VAE → `IMAGE` |
+
+### 运行行为
+
+- Loader 会启动并复用**一个常驻引擎进程**；修改加载期参数（模型、LoRA、驻留策略、`max_resident_blocks`）会重启进程并重新加载权重。
+- LoRA 在加载期融合进 DiT 权重（推理期 0 ms 额外开销），因此它是 Loader 的输入而不是 Sampler 的输入。
+- 引擎日志会回显到 ComfyUI 控制台；设置 `FK_LOG=0` 可关闭。
+- 环境变量：`FK_EXE`（引擎路径）、`FK_IDLE_TIMEOUT`（空闲 N 秒后释放显存，`0` = 一直常驻）、`FK_STARTUP_TIMEOUT`、`FK_REQUEST_TIMEOUT`。
+- 16 GB 显卡上常驻引擎约占 13.5 GiB 显存；若同一张卡还要跑其他 ComfyUI 模型，请改用 `staged` 驻留或调小 `max_resident_blocks`。
 
 ---
 
@@ -138,3 +196,6 @@ models/
 - [src/lora.cpp](src/lora.cpp) — 多格式 LoRA 解析与 GPU 权重空间融合
 - [src/safetensors.cpp](src/safetensors.cpp) & [src/memory.cpp](src/memory.cpp) — `mmap` 读取器、WDDM 显存预算器、`VramArena` 与 `AsyncWeightStreamer`
 - [tests/](tests/) — 回归测试套件（`test_core`、`test_dit_e2e`、`test_encoder`、`test_vae`、`test_lora`）
+- [src/json_mini.cpp](src/json_mini.cpp) & [include/fk/json_mini.h](include/fk/json_mini.h) — `--serve` 协议用的零依赖 JSON 解析/转义工具
+- [__init__.py](__init__.py)、[nodes.py](nodes.py)、[fk_engine.py](fk_engine.py) — ComfyUI 自定义节点与常驻引擎进程管理器
+- [tools/](tools/) — `--serve` 协议与 ComfyUI 节点的 Python 冒烟测试
