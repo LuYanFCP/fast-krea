@@ -33,8 +33,8 @@ On an **RTX 5080 (16 GB, Windows WDDM)**, `fast-krea` keeps the entire 3-model p
   - Overlap-feathered tiled decoding keeps peak VAE VRAM at `~354 MiB` (`1024×1024`) and `~468 MiB` (`2048×2048`).
 - **Multi-LoRA Stacking (`--lora`, `--lora-mode`)**:
   - Supports Diffusers/PEFT (`lora_A/B`), native, and Kohya (`lora_down/up` + `.alpha`) `.safetensors` LoRAs.
-  - `--lora-mode merge` (default): fuses stacked LoRAs on GPU at load time and re-quantizes back to target precision — **0 ms** inference overhead, but on **NVFP4 only ~13% of the delta survives** the 4-bit grid.
-  - `--lora-mode side`: keeps the quantized weights **bit-exact** and adds `scale * B (A x)` as a BF16 side branch at runtime — **zero quantization loss** (~1% extra FLOPs, ~20% wall-clock at 2560x1088), and the strength can be changed **per request** (`"lora_scale"` in `--serve`) without reloading.
+  - `--lora-mode merge`: fuses stacked LoRAs on GPU at load time and re-quantizes back to target precision — **0 ms** inference overhead, but on **NVFP4 only ~13% of the delta survives** the 4-bit grid.
+  - `--lora-mode side` (**default**): keeps the quantized weights **bit-exact** and adds `scale * B (A x)` as a BF16 side branch at runtime — **zero quantization loss** (~1% extra FLOPs, ~20% wall-clock at 2560x1088), and the strength can be changed **per request** (`"lora_scale"` in `--serve`) without reloading.
 
 ---
 

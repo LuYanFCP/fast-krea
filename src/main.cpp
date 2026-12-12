@@ -79,7 +79,7 @@ struct CliOptions {
     int vae_tile_overlap = 8;
     bool interactive = false;
     bool serve = false;   // JSON-lines request/response server on stdin/stdout
-    fk::LoraMode lora_mode = fk::LoraMode::Merge; // merge = fuse at load, side = runtime BF16 branch
+    fk::LoraMode lora_mode = fk::LoraMode::Side; // side = runtime BF16 branch (default), merge = fuse at load
 };
 
 // One generation request (CLI batch prompt or a single --serve JSON request).
@@ -154,8 +154,8 @@ void print_usage(const char* argv0) {
         "  --model-dir <dir>             Base models directory (default: models)\n"
         "  --dit <path>                  Override DiT safetensors path (NVFP4 / FP8_E4M3 / BF16)\n"
         "  --lora <path>[:<strength>]    Stack LoRA safetensors (repeatable; default strength=1.0)\n"
-        "  --lora-mode <merge|side>      merge = fuse into weights at load (default)\n"
-        "                                side = runtime BF16 branch, quantized weights stay bit-exact\n"
+        "  --lora-mode <side|merge>      side = runtime BF16 branch, quantized weights stay bit-exact (default)\n"
+        "                                merge = fuse into weights at load (0 ms overhead, lossy on NVFP4)\n"
         "  --te <path>                   Override Qwen3-VL FP8 safetensors path\n"
         "  --tokenizer <dir>             Override Qwen3-VL tokenizer directory\n"
         "  --vae <path>                  Override Qwen-Image VAE safetensors path\n"

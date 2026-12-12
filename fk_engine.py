@@ -85,7 +85,7 @@ class LaunchConfig:
     loras: List[Tuple[str, float]] = field(default_factory=list)
     residency: str = "auto"  # auto | resident | staged
     max_resident_blocks: int = -1
-    lora_mode: str = "merge"  # merge | side (side = runtime BF16 branch, no re-quantization)
+    lora_mode: str = "side"  # side | merge (side = runtime BF16 branch, no re-quantization)
 
     def argv(self) -> List[str]:
         args = ["--model-dir", self.model_dir]
@@ -105,8 +105,7 @@ class LaunchConfig:
             args.append("--staged")
         if self.max_resident_blocks >= 0:
             args += ["--max-resident-blocks", str(int(self.max_resident_blocks))]
-        if self.lora_mode != "merge":
-            args += ["--lora-mode", self.lora_mode]
+        args += ["--lora-mode", self.lora_mode]
         return args
 
     def key(self) -> str:

@@ -391,13 +391,16 @@ bool test_multi_lora_e2e_parity(
                           std::vector<float>& out_lat,
                           fk::SampleTimings& timings,
                           double& load_ms_out,
-                          double& merge_ms_out) -> bool {
+                          double& merge_ms_out,
+                          fk::LoraMode mode = fk::LoraMode::Merge,
+                          size_t* branch_bytes_out = nullptr) -> bool {
         fk::Krea2DitEngine dit;
-        if (!dit.load_weights(dit_path, nullptr, max_resident, &load_ms_out, &err, loras)) {
+        if (!dit.load_weights(dit_path, nullptr, max_resident, &load_ms_out, &err, loras, mode)) {
             std::cerr << "load_weights failed: " << err << "\n";
             return false;
         }
         merge_ms_out = dit.last_lora_merge_ms();
+        if (branch_bytes_out) *branch_bytes_out = dit.lora_branch_bytes();
 
         __nv_bfloat16 *d_hid = nullptr, *d_ctx = nullptr;
         float* d_lat = nullptr;
@@ -472,6 +475,25 @@ bool test_multi_lora_e2e_parity(
                "Resident vs Hybrid Streamed stacked LoRA parity failed!");
 
     std::cout << "  [PASS] Test 3 passed!\n";
+
+    // Test 4: LoraMode::Side (engine default) — runtime BF16 branches, quantized weights untouched
+    std::cout << "\n=== [Test 4] LoraMode::Side (runtime BF16 branches) ===\n";
+    std::vector<float> lat_side;
+    fk::SampleTimings t_side{};
+    double load_side = 0.0, merge_side = 0.0;
+    size_t side_bytes = 0;
+    CHECK_TRUE(run_engine(28, stacked_loras, true, lat_side, t_side, load_side, merge_side,
+                          fk::LoraMode::Side, &side_bytes),
+               "side-mode 28/28 run failed");
+    for (float v : lat_side) CHECK_TRUE(std::isfinite(v), "non-finite in side-branch output");
+    const double cos_base_vs_side = cosine_sim_f32(lat_base, lat_side);
+    std::printf("  Side 28/28       : load=%.1f ms | steady=%.2f ms/step | branches=%.1f MiB VRAM\n",
+                load_side, t_side.graph_step_ms, static_cast<double>(side_bytes) / (1024.0 * 1024.0));
+    std::printf("  Base vs Side     : cos_sim=%.6f (expected < 0.999 — branches alter the trajectory)\n",
+                cos_base_vs_side);
+    CHECK_TRUE(side_bytes > 0, "side mode reported no branch memory");
+    CHECK_TRUE(cos_base_vs_side < 0.999, "side-branch LoRA output unexpectedly identical to base model");
+    std::cout << "  [PASS] Test 4 passed!\n";
     return true;
 }
 

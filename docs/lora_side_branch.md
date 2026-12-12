@@ -4,8 +4,8 @@
 
 | Mode | What happens at load time | Inference cost | Delta fidelity on NVFP4 |
 | :--- | :--- | :---: | :---: |
-| `merge` (default) | Deltas are fused into the weights on GPU, then the fused weights are **re-quantized** back to the checkpoint format | 0 ms | **~13%** |
-| `side` | Quantized weights stay **bit-exact**; `scale * B (A x)` is added as a BF16 branch at runtime | +16–22% wall-clock | **100%** |
+| `side` (**default**) | Quantized weights stay **bit-exact**; `scale * B (A x)` is added as a BF16 branch at runtime | +16–22% wall-clock | **100%** |
+| `merge` | Deltas are fused into the weights on GPU, then the fused weights are **re-quantized** back to the checkpoint format | 0 ms | **~13%** |
 
 ---
 
@@ -152,5 +152,5 @@ Git LFS; no weights are included in the repository.
 * Caching cuBLASLt descriptors per shape was tried to remove the per-call setup of the tiny branch
   GEMMs and caused an access violation in `gemm_bf16`; the current implementation keeps the original
   per-call descriptor path.
-* `merge` remains the default on the CLI for backwards compatibility; the ComfyUI loader defaults to
-  `side` because it is the only mode that preserves the LoRA on NVFP4.
+* `side` is the default everywhere (CLI, `--serve`, ComfyUI loader) because it is the only mode that
+  preserves a LoRA on NVFP4; pass `--lora-mode merge` for the old zero-overhead behaviour.
