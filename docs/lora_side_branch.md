@@ -110,6 +110,8 @@ Reproduce with `build/bench_lora_mode.py` (edit the LoRA path / resolutions at t
 
 Same prompt and seed, `deepseek girl` @1.0, 2560×1088:
 
+![merge vs side-branch comparison](images/lora_side_branch_compare.jpg)
+
 | Path | Result |
 | :--- | :--- |
 | FP8 `merge` | full character (reference) |
@@ -117,12 +119,17 @@ Same prompt and seed, `deepseek girl` @1.0, 2560×1088:
 | **NVFP4 `side`** | **matches FP8** — long blue hair, fin ears, frilled apron, textured whale tail |
 | NVFP4 `side`, `lora_scale = 0` | equals the base model (per-request strength works) |
 
+Character close-up (same seed, cropped from the 2560×1088 renders):
+
+![character close-up: FP8 merge vs NVFP4 merge vs NVFP4 side](images/lora_side_branch_zoom.jpg)
+
 ---
 
 ## 7. LoRA sources
 
-LoRA weights are **not** redistributed in this repository (`models/` is gitignored). The LoRAs used
-for the measurements above come from:
+LoRA weights are **not** redistributed in this repository (`models/` is gitignored) — download them
+from the sources below and drop them into `models/loras/`. The LoRAs used for the measurements above
+come from:
 
 | LoRA | Source |
 | :--- | :--- |
@@ -130,8 +137,8 @@ for the measurements above come from:
 | `DeepSeekChan-Plus_c1-st6000` (trigger `Char_FreeLoaderFatFish_DeepSeekChan`) | ModelScope `Artanis202608/Krea2Turbo-Char_FreeLoaderFatFish_DeepSeekChan-Plus` |
 | `devilworld/*` style LoRAs (`93biscuit-krea`, `real-anime-krea2`, `anima-krea2`, `anime-krea2`, `mo-dare-krea2`, `nendoroid-krea2`, `1999-krea`, `paruno-krea-2-Turbo`, `tamomoko-krea2`, `torinon-mix`) | ModelScope `Devilworld/*` |
 
-Rendered samples are intentionally **not** committed: they are outputs of third-party LoRAs, so only
-the source links are kept here.
+The comparison images in `docs/images/` are renders produced with these LoRAs and are stored with
+Git LFS; no weights are included in the repository.
 
 ---
 

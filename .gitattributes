@@ -2,11 +2,13 @@
 # regardless of each developer's core.autocrlf setting.
 * text=auto eol=lf
 
-# Binary assets: never line-ending converted, no diff/merge heuristics.
-*.png binary
-*.jpg binary
-*.jpeg binary
-*.webp binary
+# Documentation images are stored with Git LFS (never line-ending converted, no diff/merge heuristics).
+*.png filter=lfs diff=lfs merge=lfs -text
+*.jpg filter=lfs diff=lfs merge=lfs -text
+*.jpeg filter=lfs diff=lfs merge=lfs -text
+*.webp filter=lfs diff=lfs merge=lfs -text
+
+# Binary assets that are never committed (model weights stay gitignored, see .gitignore).
 *.safetensors binary
 *.bin binary
 *.pt binary

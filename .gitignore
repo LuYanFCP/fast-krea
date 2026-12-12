@@ -23,6 +23,13 @@ models/
 *.jpeg
 *.webp
 
+# Documentation images are tracked (stored with Git LFS, see .gitattributes)
+!docs/images/
+!docs/images/*.png
+!docs/images/*.jpg
+!docs/images/*.jpeg
+!docs/images/*.webp
+
 # IDE & OS
 .vs/
 .vscode/
