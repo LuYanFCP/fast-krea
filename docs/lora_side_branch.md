@@ -119,7 +119,23 @@ Same prompt and seed, `deepseek girl` @1.0, 2560×1088:
 
 ---
 
-## 7. Notes and limitations
+## 7. LoRA sources
+
+LoRA weights are **not** redistributed in this repository (`models/` is gitignored). The LoRAs used
+for the measurements above come from:
+
+| LoRA | Source |
+| :--- | :--- |
+| `deepseek girl` (character LoRA, rank 32, trigger word `dskchan`) | <https://civarchive.com/models/3047174?modelVersionId=3464459> |
+| `DeepSeekChan-Plus_c1-st6000` (trigger `Char_FreeLoaderFatFish_DeepSeekChan`) | ModelScope `Artanis202608/Krea2Turbo-Char_FreeLoaderFatFish_DeepSeekChan-Plus` |
+| `devilworld/*` style LoRAs (`93biscuit-krea`, `real-anime-krea2`, `anima-krea2`, `anime-krea2`, `mo-dare-krea2`, `nendoroid-krea2`, `1999-krea`, `paruno-krea-2-Turbo`, `tamomoko-krea2`, `torinon-mix`) | ModelScope `Devilworld/*` |
+
+Rendered samples are intentionally **not** committed: they are outputs of third-party LoRAs, so only
+the source links are kept here.
+
+---
+
+## 8. Notes and limitations
 
 * Branch A/B tensors live in VRAM for the whole run; a large stack (6 LoRAs ≈ 1.3 GiB) eats into the
   activation budget on a 16 GB card. They could be moved to pinned host memory and uploaded per
