@@ -1,0 +1,2445 @@
+#include "fk/krea2_dit.h"
+
+#include <cuda_fp16.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iomanip>
+#include <sstream>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+
+namespace fk {
+
+const char* quant_format_name(QuantFormat fmt) noexcept {
+    switch (fmt) {
+        case QuantFormat::BF16:     return "BF16";
+        case QuantFormat::FP8_E4M3: return "FP8_E4M3";
+        case QuantFormat::NVFP4:    return "NVFP4";
+        default:                    return "UNKNOWN";
+    }
+}
+
+const char* fp4_mode_name(Fp4Mode mode) noexcept {
+    switch (mode) {
+        case Fp4Mode::AllFp4:               return "AllFp4";
+        case Fp4Mode::MixedRespectMetadata: return "MixedRespectMetadata";
+        default:                            return "Unknown";
+    }
+}
+
+namespace {
+
+constexpr size_t kAlign256 = 256ULL;
+size_t align_up(size_t v, size_t a = kAlign256) noexcept {
+    return (v + a - 1ULL) & ~(a - 1ULL);
+}
+
+size_t linear_weight_bytes(int out_f, int in_f, QuantFormat fmt) noexcept {
+    const size_t elems = static_cast<size_t>(out_f) * static_cast<size_t>(in_f);
+    switch (fmt) {
+        case QuantFormat::BF16:     return elems * 2ULL;
+        case QuantFormat::FP8_E4M3: return elems * 1ULL;
+        case QuantFormat::NVFP4:    return elems / 2ULL;
+        default:                    return elems * 2ULL;
+    }
+}
+
+size_t linear_scale_bytes(int out_f, int in_f, QuantFormat fmt) noexcept {
+    switch (fmt) {
+        case QuantFormat::BF16:     return 0ULL;
+        case QuantFormat::FP8_E4M3: return 4ULL;
+        case QuantFormat::NVFP4:    return nvfp4_swizzled_scale_size(out_f, in_f);
+        default:                    return 0ULL;
+    }
+}
+
+LinearWeightDesc make_linear_desc(
+    const std::string& base_name,
+    int out_f,
+    int in_f,
+    QuantFormat fmt,
+    bool has_bias = false,
+    bool full_precision_matmul = false) {
+    LinearWeightDesc d;
+    d.weight_name = base_name + ".weight";
+    d.out_features = out_f;
+    d.in_features = in_f;
+    d.format = fmt;
+    d.full_precision_matmul = full_precision_matmul;
+    d.weight_bytes = linear_weight_bytes(out_f, in_f, fmt);
+    d.scale_bytes = linear_scale_bytes(out_f, in_f, fmt);
+    if (fmt == QuantFormat::NVFP4) {
+        d.scale_name = base_name + ".weight_scale";
+        d.global_scale_name = base_name + ".weight_scale_2";
+        d.global_scale_bytes = 4ULL;
+    } else if (fmt == QuantFormat::FP8_E4M3) {
+        d.scale_name = base_name + ".weight_scale";
+    }
+    if (has_bias) {
+        d.bias_name = base_name + ".bias";
+        d.bias_bytes = static_cast<size_t>(out_f) * 2ULL;
+    }
+    return d;
+}
+
+bool ends_with(std::string_view s, std::string_view suffix) noexcept {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::string strip_weight_suffix(const std::string& weight_name) {
+    constexpr std::string_view kSuffix = ".weight";
+    if (ends_with(weight_name, kSuffix)) {
+        return weight_name.substr(0, weight_name.size() - kSuffix.size());
+    }
+    return weight_name;
+}
+
+float read_scalar_scale(const SafetensorsFile& sf, const TensorInfo* ti) noexcept {
+    if (!ti) return 1.0f;
+    const uint8_t* p = sf.data_ptr(*ti);
+    if (!p) return 1.0f;
+    if (ti->dtype == DType::F32 && ti->nbytes() >= 4) {
+        float v = 1.0f;
+        std::memcpy(&v, p, sizeof(float));
+        return v;
+    }
+    if (ti->dtype == DType::BF16 && ti->nbytes() >= 2) {
+        __nv_bfloat16 b{};
+        std::memcpy(&b, p, sizeof(__nv_bfloat16));
+        return __bfloat162float(b);
+    }
+    if (ti->dtype == DType::F16 && ti->nbytes() >= 2) {
+        __half h{};
+        std::memcpy(&h, p, sizeof(__half));
+        return __half2float(h);
+    }
+    return 1.0f;
+}
+
+void build_rope_pos_ids_host(int L_txt, int H_p, int W_p, int L_pad, std::vector<int32_t>& h_pos) {
+    h_pos.assign(static_cast<size_t>(L_pad) * 3ULL, 0);
+    for (int py = 0; py < H_p; ++py) {
+        for (int px = 0; px < W_p; ++px) {
+            const size_t tok = static_cast<size_t>(L_txt + py * W_p + px);
+            h_pos[tok * 3ULL + 0ULL] = 0;
+            h_pos[tok * 3ULL + 1ULL] = py;
+            h_pos[tok * 3ULL + 2ULL] = px;
+        }
+    }
+}
+
+} // namespace
+
+size_t Krea2BlockDesc::estimated_bytes() const noexcept {
+    return attn_wq.total_bytes() +
+           attn_wk.total_bytes() +
+           attn_wv.total_bytes() +
+           attn_gate.total_bytes() +
+           attn_wo.total_bytes() +
+           mlp_gate.total_bytes() +
+           mlp_up.total_bytes() +
+           mlp_down.total_bytes() +
+           norm_and_mod_bytes;
+}
+
+size_t Krea2ResidentDesc::total_bytes() const noexcept {
+    return first.total_bytes() +
+           last_linear.total_bytes() +
+           tmlp_0.total_bytes() +
+           tmlp_2.total_bytes() +
+           tproj_1.total_bytes() +
+           txtmlp_1.total_bytes() +
+           txtmlp_3.total_bytes() +
+           extra_bf16_bytes;
+}
+
+// ---------- FlowMatchEulerScheduler (Exact Krea-2 sampling.py) ----------
+
+float compute_dynamic_mu(
+    int L_img,
+    int minres,
+    int maxres,
+    float y1,
+    float y2) noexcept {
+    const float min_tok = static_cast<float>(minres / 16);
+    const float max_tok = static_cast<float>(maxres / 16);
+    const float x1 = min_tok * min_tok;
+    const float x2 = max_tok * max_tok;
+    if (x2 <= x1) return y2;
+    const float m = (y2 - y1) / (x2 - x1);
+    const float b = y1 - m * x1;
+    return m * static_cast<float>(L_img) + b;
+}
+
+float FlowMatchEulerScheduler::compute_dynamic_mu(
+    int L_img,
+    int minres,
+    int maxres,
+    float y1,
+    float y2) noexcept {
+    return fk::compute_dynamic_mu(L_img, minres, maxres, y1, y2);
+}
+
+std::vector<float> FlowMatchEulerScheduler::build_sigmas(int num_steps) const {
+    std::vector<float> sigmas;
+    if (num_steps <= 0) return sigmas;
+    sigmas.reserve(static_cast<size_t>(num_steps) + 1);
+    const double exp_mu = std::exp(static_cast<double>(mu_));
+    for (int k = 0; k <= num_steps; ++k) {
+        if (k == 0) {
+            sigmas.push_back(1.0f);
+        } else if (k == num_steps) {
+            sigmas.push_back(0.0f);
+        } else {
+            const double ts_raw = 1.0 - static_cast<double>(k) / static_cast<double>(num_steps);
+            const double t_shifted = exp_mu / (exp_mu + (1.0 / ts_raw - 1.0));
+            sigmas.push_back(static_cast<float>(t_shifted));
+        }
+    }
+    return sigmas;
+}
+
+void FlowMatchEulerScheduler::step_cpu(
+    float* sample,
+    const float* model_output,
+    size_t numel,
+    float sigma_curr,
+    float sigma_next) {
+    const float dt = sigma_next - sigma_curr;
+    for (size_t i = 0; i < numel; ++i) {
+        sample[i] += dt * model_output[i];
+    }
+}
+
+// ---------- Krea2DitEngine ----------
+
+Krea2DitEngine::Krea2DitEngine(Krea2Config config) : config_(config) {
+    build_default_block_graph(QuantFormat::NVFP4);
+}
+
+Krea2DitEngine::~Krea2DitEngine() {
+    unload();
+}
+
+void Krea2DitEngine::unload() noexcept {
+    streamer_.destroy();
+    pinned_stream_blocks_.free();
+    arena_.destroy();
+    cublas_lt_.destroy();
+    if (weight_pool_) {
+        cudaFree(weight_pool_);
+        weight_pool_ = nullptr;
+    }
+    if (budget_ && weight_pool_bytes_ > 0) {
+        budget_->release(weight_pool_bytes_);
+    }
+    weight_pool_bytes_ = 0;
+    budget_ = nullptr;
+    num_resident_blocks_ = 0;
+    last_lora_merge_ms_ = 0.0;
+    block_blob_layout_ = {};
+    block_scales_.clear();
+    dev_blocks_.clear();
+    dev_txt_layerwise_.clear();
+    dev_txt_refiner_.clear();
+    dev_resident_ = {};
+}
+
+QuantFormat Krea2DitEngine::detect_checkpoint_format(const SafetensorsFile& sf) noexcept {
+    if (const TensorInfo* ti = sf.find("blocks.0.attn.wq.weight")) {
+        if (ti->dtype == DType::U8)      return QuantFormat::NVFP4;
+        if (ti->dtype == DType::F8_E4M3) return QuantFormat::FP8_E4M3;
+        if (ti->dtype == DType::BF16)    return QuantFormat::BF16;
+    }
+    return QuantFormat::NVFP4;
+}
+
+Krea2BlockDesc Krea2DitEngine::make_block_desc(
+    const std::string& prefix,
+    int idx,
+    int dim,
+    int kv_dim,
+    int ffn_dim,
+    bool has_mod_lin,
+    QuantFormat fmt) {
+    Krea2BlockDesc blk;
+    blk.prefix = prefix;
+    blk.layer_idx = idx;
+    blk.has_mod_lin = has_mod_lin;
+
+    blk.attn_wq   = make_linear_desc(prefix + ".attn.wq",   dim,     dim, fmt, false, false);
+    blk.attn_wk   = make_linear_desc(prefix + ".attn.wk",   kv_dim,  dim, fmt, false, false);
+    blk.attn_wv   = make_linear_desc(prefix + ".attn.wv",   kv_dim,  dim, fmt, false, false);
+    blk.attn_gate = make_linear_desc(prefix + ".attn.gate", dim,     dim, fmt, false, true);
+    blk.attn_wo   = make_linear_desc(prefix + ".attn.wo",   dim,     dim, fmt, false, true);
+
+    blk.mlp_gate  = make_linear_desc(prefix + ".mlp.gate",  ffn_dim, dim,     fmt, false, false);
+    blk.mlp_up    = make_linear_desc(prefix + ".mlp.up",    ffn_dim, dim,     fmt, false, false);
+    blk.mlp_down  = make_linear_desc(prefix + ".mlp.down",  dim,     ffn_dim, fmt, false, true);
+
+    blk.prenorm_scale  = prefix + ".prenorm.scale";
+    blk.postnorm_scale = prefix + ".postnorm.scale";
+    blk.qnorm_scale    = prefix + ".attn.qknorm.qnorm.scale";
+    blk.knorm_scale    = prefix + ".attn.qknorm.knorm.scale";
+
+    blk.norm_and_mod_bytes = static_cast<size_t>(dim) * 4ULL + 512ULL;
+    if (has_mod_lin) {
+        blk.mod_lin = prefix + ".mod.lin";
+        blk.norm_and_mod_bytes += static_cast<size_t>(dim) * 6ULL * 2ULL;
+    }
+    return blk;
+}
+
+void Krea2DitEngine::build_default_block_graph(QuantFormat fmt) {
+    const int H = config_.hidden_size;
+    const int KV = config_.kv_dim();
+    const int I = config_.ffn_hidden_size;
+    const int TD = config_.text_hidden_dim;
+    const int TI = config_.txtfusion_ffn_hidden;
+
+    resident_.first       = make_linear_desc("first", H, config_.in_channels, QuantFormat::BF16, true, true);
+    resident_.last_linear = make_linear_desc("last.linear", config_.out_channels, H, QuantFormat::BF16, true, true);
+    resident_.last_norm_scale = "last.norm.scale";
+    resident_.last_mod_lin    = "last.modulation.lin";
+
+    resident_.tmlp_0  = make_linear_desc("tmlp.0", H, config_.time_freq_dim, QuantFormat::BF16, true, true);
+    resident_.tmlp_2  = make_linear_desc("tmlp.2", H, H, QuantFormat::BF16, true, true);
+    resident_.tproj_1 = make_linear_desc("tproj.1", config_.mod_chunks * H, H, QuantFormat::BF16, true, true);
+
+    resident_.txtfusion_projector = "txtfusion.projector.weight";
+    resident_.txtmlp_0_scale      = "txtmlp.0.scale";
+    resident_.txtmlp_1 = make_linear_desc("txtmlp.1", H, TD, QuantFormat::BF16, true, true);
+    resident_.txtmlp_3 = make_linear_desc("txtmlp.3", H, H, QuantFormat::BF16, true, true);
+    resident_.extra_bf16_bytes =
+        (static_cast<size_t>(H) * 2ULL) +
+        (2ULL * static_cast<size_t>(H) * 2ULL) +
+        (static_cast<size_t>(config_.num_text_layers) * 2ULL) +
+        (static_cast<size_t>(TD) * 2ULL);
+
+    blocks_.clear();
+    blocks_.reserve(static_cast<size_t>(config_.num_layers));
+    for (int i = 0; i < config_.num_layers; ++i) {
+        blocks_.push_back(make_block_desc("blocks." + std::to_string(i), i, H, KV, I, true, fmt));
+    }
+
+    txtfusion_layerwise_.clear();
+    for (int i = 0; i < config_.txtfusion_layerwise_blocks; ++i) {
+        txtfusion_layerwise_.push_back(
+            make_block_desc("txtfusion.layerwise_blocks." + std::to_string(i), i, TD, TD, TI, false, fmt));
+    }
+    txtfusion_refiner_.clear();
+    for (int i = 0; i < config_.txtfusion_refiner_blocks; ++i) {
+        txtfusion_refiner_.push_back(
+            make_block_desc("txtfusion.refiner_blocks." + std::to_string(i), i, TD, TD, TI, false, fmt));
+    }
+}
+
+size_t Krea2DitEngine::estimate_single_block_bytes(QuantFormat fmt) const noexcept {
+    const auto blk = make_block_desc("blocks.0", 0, config_.hidden_size, config_.kv_dim(), config_.ffn_hidden_size, true, fmt);
+    return blk.estimated_bytes();
+}
+
+size_t Krea2DitEngine::estimate_total_model_bytes(QuantFormat fmt) const noexcept {
+    const size_t main_blocks = estimate_single_block_bytes(fmt) * static_cast<size_t>(config_.num_layers);
+    const auto txt_blk = make_block_desc("txt", 0, config_.text_hidden_dim, config_.text_hidden_dim,
+                                         config_.txtfusion_ffn_hidden, false, fmt);
+    const size_t txt_blocks = txt_blk.estimated_bytes() *
+                              static_cast<size_t>(config_.txtfusion_layerwise_blocks + config_.txtfusion_refiner_blocks);
+    return main_blocks + txt_blocks + resident_.total_bytes();
+}
+
+size_t Krea2DitEngine::estimate_activation_arena_bytes(int latent_h, int latent_w, int txt_tokens) const noexcept {
+    const int patch_h = latent_h / config_.patch_size;
+    const int patch_w = latent_w / config_.patch_size;
+    const size_t L_total = static_cast<size_t>(patch_h) * static_cast<size_t>(patch_w) + static_cast<size_t>(txt_tokens);
+    const size_t L_pad = ((L_total + 127ULL) / 128ULL) * 128ULL;
+    const size_t H = static_cast<size_t>(config_.hidden_size);
+    const size_t I = static_cast<size_t>(config_.ffn_hidden_size);
+    const size_t max_in = std::max(H, I);
+
+    const size_t hidden_buf = L_pad * H * 2ULL;
+    const size_t kv_buf     = L_pad * static_cast<size_t>(config_.kv_dim()) * 2ULL;
+    const size_t ffn_buf    = L_pad * I * 2ULL;
+    const size_t fp4_act    = L_pad * ((max_in + 1ULL) / 2ULL) +
+                              nvfp4_swizzled_scale_size(static_cast<int>(L_pad), static_cast<int>(max_in));
+    const size_t fp8_act    = L_pad * max_in;
+    const size_t quant_act  = std::max(fp4_act, fp8_act);
+    const size_t dequant_w  = H * max_in * 2ULL;
+    const size_t cfg_vel    = 2ULL * static_cast<size_t>(config_.vae_latent_channels) *
+                              static_cast<size_t>(latent_h) * static_cast<size_t>(latent_w) * sizeof(float);
+
+    const size_t total = 7ULL * hidden_buf + 2ULL * kv_buf + 2ULL * ffn_buf +
+                         quant_act + dequant_w + cfg_vel + 32ULL * 1024ULL * 1024ULL;
+    const size_t align = 64ULL * 1024ULL * 1024ULL;
+    return ((total + align - 1ULL) / align) * align;
+}
+
+size_t Krea2DitEngine::bind_from_safetensors(const SafetensorsFile& sf, QuantFormat preferred_fmt) {
+    const QuantFormat actual_fmt = sf.find("blocks.0.attn.wq.weight")
+                                       ? detect_checkpoint_format(sf)
+                                       : preferred_fmt;
+    build_default_block_graph(actual_fmt);
+    size_t matched = 0;
+
+    auto bind_scalar_or_vec = [&](const std::string& name, size_t& accum_bytes) {
+        if (name.empty()) return;
+        if (const TensorInfo* ti = sf.find(name)) {
+            accum_bytes += static_cast<size_t>(ti->nbytes());
+            ++matched;
+        }
+    };
+
+    auto bind_linear = [&](LinearWeightDesc& d) {
+        const std::string base = strip_weight_suffix(d.weight_name);
+        if (const TensorInfo* ti = sf.find(d.weight_name)) {
+            d.weight_bytes = static_cast<size_t>(ti->nbytes());
+            if (ti->dtype == DType::BF16) {
+                d.format = QuantFormat::BF16;
+                d.scale_name.clear();
+                d.scale_bytes = 0;
+                d.global_scale_name.clear();
+                d.global_scale_bytes = 0;
+            } else if (ti->dtype == DType::F8_E4M3) {
+                d.format = QuantFormat::FP8_E4M3;
+                d.scale_name = base + ".weight_scale";
+                d.scale_bytes = 0;
+                d.global_scale_name.clear();
+                d.global_scale_bytes = 0;
+            } else if (ti->dtype == DType::U8) {
+                d.format = QuantFormat::NVFP4;
+                d.scale_name = base + ".weight_scale";
+                d.global_scale_name = base + ".weight_scale_2";
+            }
+            ++matched;
+        }
+        if (!d.scale_name.empty()) {
+            if (const TensorInfo* si = sf.find(d.scale_name)) {
+                d.scale_bytes = static_cast<size_t>(si->nbytes());
+                ++matched;
+            } else if (d.format == QuantFormat::FP8_E4M3) {
+                // Unscaled FP8 E4M3 checkpoint (no .weight_scale tensor -> implicit scale 1.0f)
+                d.scale_name.clear();
+                d.scale_bytes = 0;
+            }
+        }
+        if (!d.global_scale_name.empty()) {
+            if (const TensorInfo* gi = sf.find(d.global_scale_name)) {
+                d.global_scale_bytes = static_cast<size_t>(gi->nbytes());
+                ++matched;
+            }
+        }
+        if (!d.bias_name.empty()) {
+            if (const TensorInfo* bi = sf.find(d.bias_name)) {
+                d.bias_bytes = static_cast<size_t>(bi->nbytes());
+                ++matched;
+            }
+        }
+        // Optional ComfyUI *.comfy_quant JSON payload tensor (ignored in count, parsed for full_precision_matrix_mult)
+        if (const TensorInfo* cq = sf.find(base + ".comfy_quant")) {
+            if (cq->dtype == DType::U8 && cq->nbytes() > 0) {
+                const char* raw = reinterpret_cast<const char*>(sf.data_ptr(*cq));
+                if (raw) {
+                    std::string_view sv(raw, static_cast<size_t>(cq->nbytes()));
+                    if (sv.find("\"full_precision_matrix_mult\": true") != std::string_view::npos ||
+                        sv.find("\"full_precision_matrix_mult\":true") != std::string_view::npos) {
+                        d.full_precision_matmul = true;
+                    } else if (sv.find("\"full_precision_matrix_mult\": false") != std::string_view::npos ||
+                               sv.find("\"full_precision_matrix_mult\":false") != std::string_view::npos) {
+                        d.full_precision_matmul = false;
+                    }
+                }
+            }
+        }
+    };
+
+    auto bind_block = [&](Krea2BlockDesc& blk) {
+        bind_linear(blk.attn_wq);
+        bind_linear(blk.attn_wk);
+        bind_linear(blk.attn_wv);
+        bind_linear(blk.attn_gate);
+        bind_linear(blk.attn_wo);
+        bind_linear(blk.mlp_gate);
+        bind_linear(blk.mlp_up);
+        bind_linear(blk.mlp_down);
+        blk.norm_and_mod_bytes = 0;
+        bind_scalar_or_vec(blk.prenorm_scale, blk.norm_and_mod_bytes);
+        bind_scalar_or_vec(blk.postnorm_scale, blk.norm_and_mod_bytes);
+        bind_scalar_or_vec(blk.qnorm_scale, blk.norm_and_mod_bytes);
+        bind_scalar_or_vec(blk.knorm_scale, blk.norm_and_mod_bytes);
+        if (blk.has_mod_lin) {
+            bind_scalar_or_vec(blk.mod_lin, blk.norm_and_mod_bytes);
+        }
+    };
+
+    bind_linear(resident_.first);
+    bind_linear(resident_.last_linear);
+    bind_linear(resident_.tmlp_0);
+    bind_linear(resident_.tmlp_2);
+    bind_linear(resident_.tproj_1);
+    bind_linear(resident_.txtmlp_1);
+    bind_linear(resident_.txtmlp_3);
+    resident_.extra_bf16_bytes = 0;
+    bind_scalar_or_vec(resident_.last_norm_scale, resident_.extra_bf16_bytes);
+    bind_scalar_or_vec(resident_.last_mod_lin, resident_.extra_bf16_bytes);
+    bind_scalar_or_vec(resident_.txtfusion_projector, resident_.extra_bf16_bytes);
+    bind_scalar_or_vec(resident_.txtmlp_0_scale, resident_.extra_bf16_bytes);
+
+    for (auto& blk : blocks_) bind_block(blk);
+    for (auto& blk : txtfusion_layerwise_) bind_block(blk);
+    for (auto& blk : txtfusion_refiner_) bind_block(blk);
+
+    return matched;
+}
+
+Krea2DitEngine::DeviceBlock Krea2DitEngine::materialize_block_view(
+    uint8_t* blob_base,
+    const BlockBlobLayout& layout,
+    const BlockScalarScales& scales) noexcept {
+    auto mat_lin = [&](const LinearBlobOffsets& lo, float w_scale) -> DeviceLinear {
+        DeviceLinear dl;
+        dl.format = lo.format;
+        dl.weight = blob_base + lo.weight_off;
+        dl.scale_swizzled = (lo.scale_bytes > 0) ? (blob_base + lo.scale_off) : nullptr;
+        dl.weight_scale = w_scale;
+        dl.out_features = lo.out_features;
+        dl.in_features = lo.in_features;
+        dl.full_precision_matmul = lo.full_precision_matmul;
+        return dl;
+    };
+
+    DeviceBlock db;
+    db.attn_wq   = mat_lin(layout.attn_wq,   scales.attn_wq);
+    db.attn_wk   = mat_lin(layout.attn_wk,   scales.attn_wk);
+    db.attn_wv   = mat_lin(layout.attn_wv,   scales.attn_wv);
+    db.attn_gate = mat_lin(layout.attn_gate, scales.attn_gate);
+    db.attn_wo   = mat_lin(layout.attn_wo,   scales.attn_wo);
+    db.mlp_gate  = mat_lin(layout.mlp_gate,  scales.mlp_gate);
+    db.mlp_up    = mat_lin(layout.mlp_up,    scales.mlp_up);
+    db.mlp_down  = mat_lin(layout.mlp_down,  scales.mlp_down);
+
+    db.prenorm_scale  = reinterpret_cast<__nv_bfloat16*>(blob_base + layout.prenorm_scale_off);
+    db.postnorm_scale = reinterpret_cast<__nv_bfloat16*>(blob_base + layout.postnorm_scale_off);
+    db.qnorm_scale    = reinterpret_cast<__nv_bfloat16*>(blob_base + layout.qnorm_scale_off);
+    db.knorm_scale    = reinterpret_cast<__nv_bfloat16*>(blob_base + layout.knorm_scale_off);
+    db.mod_lin        = reinterpret_cast<__nv_bfloat16*>(blob_base + layout.mod_lin_off);
+    return db;
+}
+
+// ---------------------------------------------------------------------------
+// Unified Multi-Format + Hybrid Async Double-Buffered Streaming Weight Loader
+// ---------------------------------------------------------------------------
+bool Krea2DitEngine::load_weights(
+    const std::string& safetensors_path,
+    WddmVramBudget* budget,
+    int max_resident_blocks,
+    double* load_ms_out,
+    std::string* err_out,
+    const std::vector<LoraSpec>& loras) {
+    unload();
+    auto t0 = std::chrono::high_resolution_clock::now();
+
+    LoraBundle lora_bundle;
+    const bool has_loras = !loras.empty();
+    if (has_loras) {
+        if (!lora_bundle.load(loras, err_out)) {
+            return false;
+        }
+    }
+
+    SafetensorsFile sf;
+    if (!sf.open(safetensors_path, err_out)) {
+        return false;
+    }
+
+    const QuantFormat detected_fmt = detect_checkpoint_format(sf);
+    const size_t bound = bind_from_safetensors(sf, detected_fmt);
+    size_t ignored_meta_tensors = 0;
+    for (const auto& t : sf.tensors()) {
+        if (ends_with(t.name, ".comfy_quant")) {
+            ++ignored_meta_tensors;
+        }
+    }
+    if (bound + ignored_meta_tensors != sf.tensors().size()) {
+        if (err_out) {
+            *err_out = "Tensor bind count mismatch: bound " + std::to_string(bound) +
+                       " (+ " + std::to_string(ignored_meta_tensors) + " comfy_quant) of " +
+                       std::to_string(sf.tensors().size());
+        }
+        return false;
+    }
+
+    if (!cublas_lt_.init(CublasLtEngine::kDefaultWorkspaceBytes, err_out)) {
+        return false;
+    }
+
+    loaded_format_ = detected_fmt;
+    const int N_blocks = static_cast<int>(blocks_.size());
+
+    // 1. Validate fixed resident + txtfusion tensors and compute fixed GPU pool bytes
+    size_t fixed_pool_bytes = 0;
+    bool need_sf_staging = false;
+
+    auto count_bf16_tensor = [&](const std::string& name, size_t& accum) -> bool {
+        const TensorInfo* ti = sf.find(name);
+        if (!ti) {
+            if (err_out) *err_out = "Missing BF16 tensor: " + name;
+            return false;
+        }
+        accum += align_up(static_cast<size_t>(ti->nbytes()));
+        return true;
+    };
+    auto count_bf16_linear = [&](const LinearWeightDesc& d, size_t& accum) -> bool {
+        if (!count_bf16_tensor(d.weight_name, accum)) return false;
+        if (!d.bias_name.empty() && !count_bf16_tensor(d.bias_name, accum)) return false;
+        return true;
+    };
+    auto validate_linear = [&](const LinearWeightDesc& d, float* scalar_scale_out, bool on_gpu_CheckSwiz) -> bool {
+        const TensorInfo* tw = sf.find(d.weight_name);
+        if (!tw) {
+            if (err_out) *err_out = "Missing linear weight: " + d.weight_name;
+            return false;
+        }
+        const size_t expected_w = linear_weight_bytes(d.out_features, d.in_features, d.format);
+        if (static_cast<size_t>(tw->nbytes()) != expected_w) {
+            if (err_out) {
+                *err_out = "Weight byte size mismatch for " + d.weight_name + ": got " +
+                           std::to_string(tw->nbytes()) + ", expected " + std::to_string(expected_w);
+            }
+            return false;
+        }
+        float w_scale = 1.0f;
+        if (d.format == QuantFormat::NVFP4) {
+            const TensorInfo* ts = sf.find(d.scale_name);
+            const TensorInfo* ts2 = sf.find(d.global_scale_name);
+            if (!ts || !ts2) {
+                if (err_out) *err_out = "Missing NVFP4 scale tensor(s) for: " + d.weight_name;
+                return false;
+            }
+            const size_t s_swiz = nvfp4_swizzled_scale_size(d.out_features, d.in_features);
+            if (on_gpu_CheckSwiz && static_cast<size_t>(ts->nbytes()) != s_swiz) {
+                need_sf_staging = true;
+            }
+            w_scale = read_scalar_scale(sf, ts2);
+        } else if (d.format == QuantFormat::FP8_E4M3) {
+            if (!d.scale_name.empty()) {
+                const TensorInfo* ts = sf.find(d.scale_name);
+                if (!ts) {
+                    if (err_out) *err_out = "Missing FP8 weight_scale tensor: " + d.scale_name;
+                    return false;
+                }
+                w_scale = read_scalar_scale(sf, ts);
+            }
+        }
+        if (scalar_scale_out) *scalar_scale_out = w_scale;
+        return true;
+    };
+    auto count_txt_block = [&](const Krea2BlockDesc& b) -> bool {
+        const LinearWeightDesc* lins[8] = {
+            &b.attn_wq, &b.attn_wk, &b.attn_wv, &b.attn_gate,
+            &b.attn_wo, &b.mlp_gate, &b.mlp_up, &b.mlp_down
+        };
+        for (const LinearWeightDesc* ld : lins) {
+            if (!validate_linear(*ld, nullptr, true)) return false;
+            fixed_pool_bytes += align_up(linear_weight_bytes(ld->out_features, ld->in_features, ld->format));
+            fixed_pool_bytes += align_up(linear_scale_bytes(ld->out_features, ld->in_features, ld->format));
+        }
+        if (!count_bf16_tensor(b.prenorm_scale, fixed_pool_bytes) ||
+            !count_bf16_tensor(b.postnorm_scale, fixed_pool_bytes) ||
+            !count_bf16_tensor(b.qnorm_scale, fixed_pool_bytes) ||
+            !count_bf16_tensor(b.knorm_scale, fixed_pool_bytes)) {
+            return false;
+        }
+        if (b.has_mod_lin && !count_bf16_tensor(b.mod_lin, fixed_pool_bytes)) return false;
+        return true;
+    };
+
+    if (!count_bf16_linear(resident_.first, fixed_pool_bytes) ||
+        !count_bf16_linear(resident_.last_linear, fixed_pool_bytes) ||
+        !count_bf16_tensor(resident_.last_norm_scale, fixed_pool_bytes) ||
+        !count_bf16_tensor(resident_.last_mod_lin, fixed_pool_bytes) ||
+        !count_bf16_linear(resident_.tmlp_0, fixed_pool_bytes) ||
+        !count_bf16_linear(resident_.tmlp_2, fixed_pool_bytes) ||
+        !count_bf16_linear(resident_.tproj_1, fixed_pool_bytes) ||
+        !count_bf16_tensor(resident_.txtfusion_projector, fixed_pool_bytes) ||
+        !count_bf16_tensor(resident_.txtmlp_0_scale, fixed_pool_bytes) ||
+        !count_bf16_linear(resident_.txtmlp_1, fixed_pool_bytes) ||
+        !count_bf16_linear(resident_.txtmlp_3, fixed_pool_bytes)) {
+        unload();
+        return false;
+    }
+    for (const auto& b : txtfusion_layerwise_) {
+        if (!count_txt_block(b)) { unload(); return false; }
+    }
+    for (const auto& b : txtfusion_refiner_) {
+        if (!count_txt_block(b)) { unload(); return false; }
+    }
+
+    // 2. Compute uniform BlockBlobLayout for main DiT blocks (blocks.0 .. blocks.N-1)
+    block_blob_layout_ = {};
+    if (N_blocks > 0) {
+        const Krea2BlockDesc& b0 = blocks_[0];
+        size_t off = 0;
+        auto make_lo = [&](const LinearWeightDesc& d) -> LinearBlobOffsets {
+            LinearBlobOffsets lo;
+            lo.format = d.format;
+            lo.out_features = d.out_features;
+            lo.in_features = d.in_features;
+            lo.full_precision_matmul = d.full_precision_matmul;
+            lo.weight_off = off;
+            lo.weight_bytes = linear_weight_bytes(d.out_features, d.in_features, d.format);
+            off += align_up(lo.weight_bytes);
+            lo.scale_off = off;
+            lo.scale_bytes = linear_scale_bytes(d.out_features, d.in_features, d.format);
+            off += align_up(lo.scale_bytes);
+            return lo;
+        };
+        block_blob_layout_.attn_wq   = make_lo(b0.attn_wq);
+        block_blob_layout_.attn_wk   = make_lo(b0.attn_wk);
+        block_blob_layout_.attn_wv   = make_lo(b0.attn_wv);
+        block_blob_layout_.attn_gate = make_lo(b0.attn_gate);
+        block_blob_layout_.attn_wo   = make_lo(b0.attn_wo);
+        block_blob_layout_.mlp_gate  = make_lo(b0.mlp_gate);
+        block_blob_layout_.mlp_up    = make_lo(b0.mlp_up);
+        block_blob_layout_.mlp_down  = make_lo(b0.mlp_down);
+
+        const auto add_norm_off = [&](const std::string& name, size_t& out_off) -> bool {
+            const TensorInfo* ti = sf.find(name);
+            if (!ti) {
+                if (err_out) *err_out = "Missing block tensor: " + name;
+                return false;
+            }
+            out_off = off;
+            off += align_up(static_cast<size_t>(ti->nbytes()));
+            return true;
+        };
+        if (!add_norm_off(b0.prenorm_scale, block_blob_layout_.prenorm_scale_off) ||
+            !add_norm_off(b0.postnorm_scale, block_blob_layout_.postnorm_scale_off) ||
+            !add_norm_off(b0.qnorm_scale, block_blob_layout_.qnorm_scale_off) ||
+            !add_norm_off(b0.knorm_scale, block_blob_layout_.knorm_scale_off) ||
+            !add_norm_off(b0.mod_lin, block_blob_layout_.mod_lin_off)) {
+            unload();
+            return false;
+        }
+        block_blob_layout_.total_bytes = off;
+    }
+
+    // Validate all N_blocks and collect per-block scalar scales
+    block_scales_.assign(static_cast<size_t>(N_blocks), BlockScalarScales{});
+    for (int i = 0; i < N_blocks; ++i) {
+        const Krea2BlockDesc& b = blocks_[i];
+        BlockScalarScales& sc = block_scales_[i];
+        if (!validate_linear(b.attn_wq,   &sc.attn_wq,   true) ||
+            !validate_linear(b.attn_wk,   &sc.attn_wk,   true) ||
+            !validate_linear(b.attn_wv,   &sc.attn_wv,   true) ||
+            !validate_linear(b.attn_gate, &sc.attn_gate, true) ||
+            !validate_linear(b.attn_wo,   &sc.attn_wo,   true) ||
+            !validate_linear(b.mlp_gate,  &sc.mlp_gate,  true) ||
+            !validate_linear(b.mlp_up,    &sc.mlp_up,    true) ||
+            !validate_linear(b.mlp_down,  &sc.mlp_down,  true)) {
+            unload();
+            return false;
+        }
+        auto check_bf16_matches = [&](const std::string& name, const std::string& ref_name) -> bool {
+            const TensorInfo* ti = sf.find(name);
+            const TensorInfo* tr = sf.find(ref_name);
+            if (!ti || !tr || ti->nbytes() != tr->nbytes()) {
+                if (err_out) *err_out = "Missing or mismatched block BF16 tensor: " + name;
+                return false;
+            }
+            return true;
+        };
+        if (!check_bf16_matches(b.prenorm_scale,  blocks_[0].prenorm_scale) ||
+            !check_bf16_matches(b.postnorm_scale, blocks_[0].postnorm_scale) ||
+            !check_bf16_matches(b.qnorm_scale,    blocks_[0].qnorm_scale) ||
+            !check_bf16_matches(b.knorm_scale,    blocks_[0].knorm_scale) ||
+            !check_bf16_matches(b.mod_lin,        blocks_[0].mod_lin)) {
+            unload();
+            return false;
+        }
+    }
+
+    // 3. Determine num_resident_blocks_ (R in VRAM, N_blocks - R in Pinned Host RAM)
+    const size_t single_blk_bytes = block_blob_layout_.total_bytes;
+    int R = N_blocks;
+    if (max_resident_blocks >= 0) {
+        R = std::min(max_resident_blocks, N_blocks);
+    } else if (budget != nullptr) {
+        const size_t avail = budget->remaining_budget_bytes();
+        const size_t runtime_reserve = estimate_activation_arena_bytes(128, 128, 256) +
+                                       CublasLtEngine::kDefaultWorkspaceBytes;
+        const size_t all_res_need = fixed_pool_bytes + static_cast<size_t>(N_blocks) * single_blk_bytes + runtime_reserve;
+        if (all_res_need <= avail) {
+            R = N_blocks;
+        } else {
+            const size_t stream_base = fixed_pool_bytes +
+                                       AsyncWeightStreamer::kNumSlots * single_blk_bytes +
+                                       runtime_reserve;
+            if (avail > stream_base && single_blk_bytes > 0 && N_blocks > 1) {
+                const size_t fit = (avail - stream_base) / single_blk_bytes;
+                R = static_cast<int>(std::min<size_t>(fit, static_cast<size_t>(N_blocks - 1)));
+            } else {
+                R = 0;
+            }
+        }
+    }
+    num_resident_blocks_ = R;
+    const int S = N_blocks - R;
+
+    // 4. Allocate GPU weight_pool_, optional AsyncWeightStreamer (2 slots), and PinnedHostBuffer
+    const size_t pool_size = fixed_pool_bytes + static_cast<size_t>(R) * single_blk_bytes;
+    if (budget && !budget->try_reserve(pool_size)) {
+        if (err_out) *err_out = "DiT resident weight pool exceeds WDDM VRAM budget";
+        unload();
+        return false;
+    }
+
+    void* raw_pool = nullptr;
+    cudaError_t cerr = cudaMalloc(&raw_pool, pool_size);
+    if (cerr != cudaSuccess) {
+        if (budget) budget->release(pool_size);
+        if (err_out) *err_out = std::string("cudaMalloc(weight_pool) failed: ") + cudaGetErrorString(cerr);
+        unload();
+        return false;
+    }
+    weight_pool_ = static_cast<uint8_t*>(raw_pool);
+    weight_pool_bytes_ = pool_size;
+    budget_ = budget;
+
+    if (S > 0) {
+        if (!streamer_.init(single_blk_bytes, budget, err_out)) {
+            unload();
+            return false;
+        }
+        if (!pinned_stream_blocks_.allocate(static_cast<size_t>(S) * single_blk_bytes, err_out)) {
+            unload();
+            return false;
+        }
+    }
+
+    uint8_t* d_sf_staging = nullptr;
+    if (need_sf_staging) {
+        constexpr size_t kSfStagingBytes = 16ULL * 1024ULL * 1024ULL;
+        cerr = cudaMalloc(&d_sf_staging, kSfStagingBytes);
+        if (cerr != cudaSuccess) {
+            if (err_out) *err_out = std::string("cudaMalloc(sf_staging) failed: ") + cudaGetErrorString(cerr);
+            unload();
+            return false;
+        }
+    }
+
+    cudaStream_t load_stream = nullptr;
+    cudaStreamCreateWithFlags(&load_stream, cudaStreamNonBlocking);
+
+    // Optional temporary GPU merge buffers for Zero-Overhead Multi-LoRA Weight-Space Merge
+    const bool active_lora_merge = has_loras && (lora_bundle.total_pairs_matched() > 0);
+    __nv_bfloat16* d_merge_w = nullptr;
+    void* d_lora_raw = nullptr;
+    __nv_bfloat16* d_lora_a = nullptr;
+    __nv_bfloat16* d_lora_b = nullptr;
+    __nv_bfloat16* d_lora_at = nullptr;
+    float* d_amax = nullptr;
+    float* d_fp8_scale = nullptr;
+    uint8_t* d_stream_w = nullptr;
+    uint8_t* d_stream_sf = nullptr;
+
+    auto cleanup_load_temps = [&]() noexcept {
+        if (load_stream) { cudaStreamDestroy(load_stream); load_stream = nullptr; }
+        if (d_sf_staging) { cudaFree(d_sf_staging); d_sf_staging = nullptr; }
+        if (d_merge_w) { cudaFree(d_merge_w); d_merge_w = nullptr; }
+        if (d_lora_raw) { cudaFree(d_lora_raw); d_lora_raw = nullptr; }
+        if (d_lora_a) { cudaFree(d_lora_a); d_lora_a = nullptr; }
+        if (d_lora_b) { cudaFree(d_lora_b); d_lora_b = nullptr; }
+        if (d_lora_at) { cudaFree(d_lora_at); d_lora_at = nullptr; }
+        if (d_amax) { cudaFree(d_amax); d_amax = nullptr; }
+        if (d_fp8_scale) { cudaFree(d_fp8_scale); d_fp8_scale = nullptr; }
+        if (d_stream_w) { cudaFree(d_stream_w); d_stream_w = nullptr; }
+        if (d_stream_sf) { cudaFree(d_stream_sf); d_stream_sf = nullptr; }
+    };
+
+    if (active_lora_merge) {
+        size_t max_block_elems = static_cast<size_t>(config_.ffn_hidden_size) * static_cast<size_t>(config_.hidden_size);
+        max_block_elems = std::max(max_block_elems, static_cast<size_t>(config_.hidden_size) * static_cast<size_t>(config_.hidden_size));
+        size_t max_raw_bytes = 4096ULL;
+        size_t max_a_elems = 1024ULL;
+        size_t max_b_elems = 1024ULL;
+        for (const auto& kv : lora_bundle.layers()) {
+            for (const LoraLayerDelta& d : kv.second) {
+                max_raw_bytes = std::max(max_raw_bytes, static_cast<size_t>(std::max(d.lora_a->nbytes(), d.lora_b->nbytes())));
+                max_a_elems = std::max(max_a_elems, static_cast<size_t>(d.rank) * static_cast<size_t>(d.in_features));
+                max_b_elems = std::max(max_b_elems, static_cast<size_t>(d.out_features) * static_cast<size_t>(d.rank));
+            }
+        }
+
+        size_t max_stream_w_bytes = 0;
+        size_t max_stream_sf_bytes = 0;
+        if (S > 0 && N_blocks > 0) {
+            const LinearBlobOffsets* los[8] = {
+                &block_blob_layout_.attn_wq, &block_blob_layout_.attn_wk, &block_blob_layout_.attn_wv,
+                &block_blob_layout_.attn_gate, &block_blob_layout_.attn_wo, &block_blob_layout_.mlp_gate,
+                &block_blob_layout_.mlp_up, &block_blob_layout_.mlp_down
+            };
+            for (const LinearBlobOffsets* lo : los) {
+                if (lo->format != QuantFormat::BF16) {
+                    max_stream_w_bytes = std::max(max_stream_w_bytes, lo->weight_bytes);
+                }
+                if (lo->format == QuantFormat::NVFP4) {
+                    max_stream_sf_bytes = std::max(max_stream_sf_bytes, lo->scale_bytes);
+                }
+            }
+        }
+
+        auto alloc_temp = [&](auto** ptr, size_t bytes, const char* tag) -> bool {
+            if (bytes == 0) return true;
+            cudaError_t e = cudaMalloc(ptr, bytes);
+            if (e != cudaSuccess) {
+                if (err_out) *err_out = std::string("cudaMalloc(") + tag + ") failed: " + cudaGetErrorString(e);
+                return false;
+            }
+            return true;
+        };
+
+        if (!alloc_temp(&d_merge_w, max_block_elems * sizeof(__nv_bfloat16), "d_merge_w") ||
+            !alloc_temp(&d_lora_raw, align_up(max_raw_bytes), "d_lora_raw") ||
+            !alloc_temp(&d_lora_a, max_a_elems * sizeof(__nv_bfloat16), "d_lora_a") ||
+            !alloc_temp(&d_lora_b, max_b_elems * sizeof(__nv_bfloat16), "d_lora_b") ||
+            !alloc_temp(&d_lora_at, max_a_elems * sizeof(__nv_bfloat16), "d_lora_at") ||
+            !alloc_temp(&d_amax, sizeof(float), "d_amax") ||
+            !alloc_temp(&d_fp8_scale, sizeof(float), "d_fp8_scale") ||
+            !alloc_temp(&d_stream_w, max_stream_w_bytes, "d_stream_w") ||
+            !alloc_temp(&d_stream_sf, max_stream_sf_bytes, "d_stream_sf")) {
+            cleanup_load_temps();
+            unload();
+            return false;
+        }
+    }
+
+    double lora_merge_ms = 0.0;
+    size_t lora_layers_merged = 0;
+
+    auto apply_lora_deltas_bf16 = [&](const std::string& canon_key, __nv_bfloat16* d_w_bf16, int out_f, int in_f) -> bool {
+        if (!active_lora_merge) return true;
+        const std::vector<LoraLayerDelta>* deltas = lora_bundle.find_deltas(canon_key);
+        if (!deltas) return true;
+
+        for (const LoraLayerDelta& delta : *deltas) {
+            if (delta.out_features != out_f || delta.in_features != in_f) {
+                if (err_out) {
+                    *err_out = "LoRA shape mismatch for '" + canon_key + "': LoRA [" +
+                               std::to_string(delta.out_features) + ", " + std::to_string(delta.in_features) +
+                               "] vs base [" + std::to_string(out_f) + ", " + std::to_string(in_f) + "]";
+                }
+                return false;
+            }
+            if (std::fabs(delta.scale) < 1e-12f) continue;
+
+            // Upload & convert A [rank, in_f] -> BF16, then transpose -> A_T [in_f, rank]
+            const size_t a_elems = static_cast<size_t>(delta.rank) * static_cast<size_t>(in_f);
+            if (delta.lora_a->dtype == DType::BF16) {
+                cudaMemcpyAsync(d_lora_a, delta.sf->data_ptr(*delta.lora_a),
+                                static_cast<size_t>(delta.lora_a->nbytes()), cudaMemcpyHostToDevice, load_stream);
+            } else {
+                cudaMemcpyAsync(d_lora_raw, delta.sf->data_ptr(*delta.lora_a),
+                                static_cast<size_t>(delta.lora_a->nbytes()), cudaMemcpyHostToDevice, load_stream);
+                convert_to_bf16_gpu(d_lora_raw, delta.lora_a->dtype, d_lora_a, a_elems, load_stream);
+            }
+            transpose_bf16_gpu(d_lora_a, d_lora_at, delta.rank, in_f, load_stream);
+
+            // Upload & convert B [out_f, rank] -> BF16
+            const size_t b_elems = static_cast<size_t>(out_f) * static_cast<size_t>(delta.rank);
+            if (delta.lora_b->dtype == DType::BF16) {
+                cudaMemcpyAsync(d_lora_b, delta.sf->data_ptr(*delta.lora_b),
+                                static_cast<size_t>(delta.lora_b->nbytes()), cudaMemcpyHostToDevice, load_stream);
+            } else {
+                cudaMemcpyAsync(d_lora_raw, delta.sf->data_ptr(*delta.lora_b),
+                                static_cast<size_t>(delta.lora_b->nbytes()), cudaMemcpyHostToDevice, load_stream);
+                convert_to_bf16_gpu(d_lora_raw, delta.lora_b->dtype, d_lora_b, b_elems, load_stream);
+            }
+
+            // W_bf16[out_f, in_f] += scale * (B[out_f, R] @ A_T[in_f, R]^T)
+            if (!cublas_lt_.gemm_bf16(
+                    out_f, in_f, delta.rank,
+                    d_lora_b, d_lora_at, d_w_bf16,
+                    delta.scale, 1.0f, d_w_bf16,
+                    load_stream, err_out)) {
+                return false;
+            }
+        }
+        ++lora_layers_merged;
+        return true;
+    };
+
+    // Pre-reserved host staging for FP8 device scale floats uploaded asynchronously on load_stream
+    std::vector<float> fp8_scale_staging;
+    fp8_scale_staging.reserve(static_cast<size_t>(
+        (config_.txtfusion_layerwise_blocks + config_.txtfusion_refiner_blocks + R + 4) * 8));
+
+    size_t cursor = 0;
+    auto alloc_from_pool = [&](size_t nbytes) -> uint8_t* {
+        uint8_t* p = weight_pool_ + cursor;
+        cursor += align_up(nbytes);
+        return p;
+    };
+
+    auto upload_bf16 = [&](const std::string& name) -> __nv_bfloat16* {
+        const TensorInfo* ti = sf.find(name);
+        const size_t nb = static_cast<size_t>(ti->nbytes());
+        uint8_t* dst = alloc_from_pool(nb);
+        cudaMemcpyAsync(dst, sf.data_ptr(*ti), nb, cudaMemcpyHostToDevice, load_stream);
+        return reinterpret_cast<__nv_bfloat16*>(dst);
+    };
+
+    auto upload_bf16_linear = [&](const LinearWeightDesc& d, DeviceLinearBf16& out) -> bool {
+        out.weight = upload_bf16(d.weight_name);
+        out.bias = d.bias_name.empty() ? nullptr : upload_bf16(d.bias_name);
+        out.out_features = d.out_features;
+        out.in_features = d.in_features;
+        if (active_lora_merge) {
+            const std::string canon = strip_weight_suffix(d.weight_name);
+            if (lora_bundle.find_deltas(canon)) {
+                auto tm0 = std::chrono::high_resolution_clock::now();
+                if (!apply_lora_deltas_bf16(canon, out.weight, d.out_features, d.in_features)) {
+                    return false;
+                }
+                auto tm1 = std::chrono::high_resolution_clock::now();
+                lora_merge_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+            }
+        }
+        return true;
+    };
+
+    auto upload_linear_to_gpu = [&](const LinearWeightDesc& d, uint8_t* w_dst, uint8_t* s_dst, float& w_scale_inout) -> bool {
+        const TensorInfo* tw = sf.find(d.weight_name);
+        const size_t w_nb = static_cast<size_t>(tw->nbytes());
+        cudaMemcpyAsync(w_dst, sf.data_ptr(*tw), w_nb, cudaMemcpyHostToDevice, load_stream);
+
+        if (d.format == QuantFormat::NVFP4) {
+            const TensorInfo* ts = sf.find(d.scale_name);
+            const size_t s_lin_nb = static_cast<size_t>(ts->nbytes());
+            const size_t s_swiz_nb = nvfp4_swizzled_scale_size(d.out_features, d.in_features);
+            if (s_lin_nb == s_swiz_nb) {
+                cudaMemcpyAsync(s_dst, sf.data_ptr(*ts), s_swiz_nb, cudaMemcpyHostToDevice, load_stream);
+            } else {
+                cudaMemcpyAsync(d_sf_staging, sf.data_ptr(*ts), s_lin_nb, cudaMemcpyHostToDevice, load_stream);
+                swizzle_nvfp4_scales_gpu(d_sf_staging, s_dst, d.out_features, d.in_features, load_stream);
+            }
+        } else if (d.format == QuantFormat::FP8_E4M3) {
+            fp8_scale_staging.push_back(w_scale_inout);
+            cudaMemcpyAsync(s_dst, &fp8_scale_staging.back(), sizeof(float), cudaMemcpyHostToDevice, load_stream);
+        }
+
+        if (!active_lora_merge) return true;
+        const std::string canon = strip_weight_suffix(d.weight_name);
+        if (!lora_bundle.find_deltas(canon)) return true;
+
+        if (d.format == QuantFormat::BF16) {
+            auto tm0 = std::chrono::high_resolution_clock::now();
+            const bool ok = apply_lora_deltas_bf16(canon, reinterpret_cast<__nv_bfloat16*>(w_dst), d.out_features, d.in_features);
+            auto tm1 = std::chrono::high_resolution_clock::now();
+            lora_merge_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+            return ok;
+        }
+
+        const size_t numel = static_cast<size_t>(d.out_features) * static_cast<size_t>(d.in_features);
+        auto tm0 = std::chrono::high_resolution_clock::now();
+        if (d.format == QuantFormat::FP8_E4M3) {
+            dequant_fp8_e4m3_to_bf16_gpu(w_dst, w_scale_inout, d_merge_w, numel, load_stream);
+            if (!apply_lora_deltas_bf16(canon, d_merge_w, d.out_features, d.in_features)) return false;
+            quantize_bf16_to_fp8_e4m3_gpu(
+                d_merge_w, reinterpret_cast<__nv_fp8_e4m3*>(w_dst),
+                d_amax, reinterpret_cast<float*>(s_dst), numel, load_stream);
+            float new_scale = 1.0f;
+            cudaMemcpyAsync(&new_scale, s_dst, sizeof(float), cudaMemcpyDeviceToHost, load_stream);
+            cudaStreamSynchronize(load_stream);
+            w_scale_inout = new_scale;
+        } else if (d.format == QuantFormat::NVFP4) {
+            dequant_nvfp4_to_bf16_gpu(
+                w_dst, s_dst, w_scale_inout, d_merge_w,
+                d.out_features, d.in_features, load_stream, /*swizzled_scales=*/true);
+            if (!apply_lora_deltas_bf16(canon, d_merge_w, d.out_features, d.in_features)) return false;
+            compute_amax_bf16_gpu(d_merge_w, d_amax, numel, load_stream);
+            float h_amax = 0.0f;
+            cudaMemcpyAsync(&h_amax, d_amax, sizeof(float), cudaMemcpyDeviceToHost, load_stream);
+            cudaStreamSynchronize(load_stream);
+            const float new_scale_2 = std::max(h_amax / (6.0f * 448.0f), 1e-12f);
+            quantize_bf16_to_nvfp4_vec16(
+                d_merge_w, w_dst, s_dst, d.out_features, d.in_features, new_scale_2, load_stream);
+            w_scale_inout = new_scale_2;
+        }
+        auto tm1 = std::chrono::high_resolution_clock::now();
+        lora_merge_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+        return true;
+    };
+
+    auto upload_txt_linear = [&](const LinearWeightDesc& d, DeviceLinear& out) -> bool {
+        out = {};
+        out.format = d.format;
+        out.out_features = d.out_features;
+        out.in_features = d.in_features;
+        out.full_precision_matmul = d.full_precision_matmul;
+
+        float w_scale = 1.0f;
+        if (d.format == QuantFormat::NVFP4) {
+            w_scale = read_scalar_scale(sf, sf.find(d.global_scale_name));
+        } else if (d.format == QuantFormat::FP8_E4M3 && !d.scale_name.empty()) {
+            w_scale = read_scalar_scale(sf, sf.find(d.scale_name));
+        }
+
+        const size_t w_nb = linear_weight_bytes(d.out_features, d.in_features, d.format);
+        const size_t s_nb = linear_scale_bytes(d.out_features, d.in_features, d.format);
+        out.weight = alloc_from_pool(w_nb);
+        out.scale_swizzled = (s_nb > 0) ? alloc_from_pool(s_nb) : nullptr;
+        if (!upload_linear_to_gpu(d, out.weight, out.scale_swizzled, w_scale)) {
+            return false;
+        }
+        out.weight_scale = w_scale;
+        return true;
+    };
+
+    auto upload_txt_block = [&](const Krea2BlockDesc& b, DeviceBlock& db) -> bool {
+        db = {};
+        if (!upload_txt_linear(b.attn_wq,   db.attn_wq) ||
+            !upload_txt_linear(b.attn_wk,   db.attn_wk) ||
+            !upload_txt_linear(b.attn_wv,   db.attn_wv) ||
+            !upload_txt_linear(b.attn_gate, db.attn_gate) ||
+            !upload_txt_linear(b.attn_wo,   db.attn_wo) ||
+            !upload_txt_linear(b.mlp_gate,  db.mlp_gate) ||
+            !upload_txt_linear(b.mlp_up,    db.mlp_up) ||
+            !upload_txt_linear(b.mlp_down,  db.mlp_down)) {
+            return false;
+        }
+
+        db.prenorm_scale  = upload_bf16(b.prenorm_scale);
+        db.postnorm_scale = upload_bf16(b.postnorm_scale);
+        db.qnorm_scale    = upload_bf16(b.qnorm_scale);
+        db.knorm_scale    = upload_bf16(b.knorm_scale);
+        db.mod_lin        = b.has_mod_lin ? upload_bf16(b.mod_lin) : nullptr;
+        return true;
+    };
+
+    auto t_merge_wall0 = std::chrono::high_resolution_clock::now();
+
+    // 5. Upload fixed resident + txtfusion blocks to GPU
+    if (!upload_bf16_linear(resident_.first, dev_resident_.first) ||
+        !upload_bf16_linear(resident_.last_linear, dev_resident_.last_linear)) {
+        cleanup_load_temps(); unload(); return false;
+    }
+    dev_resident_.last_norm_scale = upload_bf16(resident_.last_norm_scale);
+    dev_resident_.last_mod_lin    = upload_bf16(resident_.last_mod_lin);
+    if (!upload_bf16_linear(resident_.tmlp_0, dev_resident_.tmlp_0) ||
+        !upload_bf16_linear(resident_.tmlp_2, dev_resident_.tmlp_2) ||
+        !upload_bf16_linear(resident_.tproj_1, dev_resident_.tproj_1)) {
+        cleanup_load_temps(); unload(); return false;
+    }
+    dev_resident_.txtfusion_projector = upload_bf16(resident_.txtfusion_projector);
+    if (active_lora_merge) {
+        if (!apply_lora_deltas_bf16("txtfusion.projector", dev_resident_.txtfusion_projector, 1, config_.num_text_layers)) {
+            cleanup_load_temps(); unload(); return false;
+        }
+    }
+    dev_resident_.txtmlp_0_scale = upload_bf16(resident_.txtmlp_0_scale);
+    if (!upload_bf16_linear(resident_.txtmlp_1, dev_resident_.txtmlp_1) ||
+        !upload_bf16_linear(resident_.txtmlp_3, dev_resident_.txtmlp_3)) {
+        cleanup_load_temps(); unload(); return false;
+    }
+
+    dev_txt_layerwise_.reserve(txtfusion_layerwise_.size());
+    for (const auto& b : txtfusion_layerwise_) {
+        DeviceBlock db;
+        if (!upload_txt_block(b, db)) { cleanup_load_temps(); unload(); return false; }
+        dev_txt_layerwise_.push_back(db);
+    }
+    dev_txt_refiner_.reserve(txtfusion_refiner_.size());
+    for (const auto& b : txtfusion_refiner_) {
+        DeviceBlock db;
+        if (!upload_txt_block(b, db)) { cleanup_load_temps(); unload(); return false; }
+        dev_txt_refiner_.push_back(db);
+    }
+
+    // 6. Upload resident DiT blocks [0 .. R-1] into contiguous BlockBlobLayout slots in weight_pool_
+    dev_blocks_.reserve(static_cast<size_t>(R));
+    for (int i = 0; i < R; ++i) {
+        const Krea2BlockDesc& b = blocks_[i];
+        BlockScalarScales& sc = block_scales_[i];
+        uint8_t* blob = alloc_from_pool(single_blk_bytes);
+
+        auto up_lo = [&](const LinearWeightDesc& d, const LinearBlobOffsets& lo, float& w_sc) -> bool {
+            return upload_linear_to_gpu(d, blob + lo.weight_off, (lo.scale_bytes > 0) ? (blob + lo.scale_off) : nullptr, w_sc);
+        };
+        if (!up_lo(b.attn_wq,   block_blob_layout_.attn_wq,   sc.attn_wq) ||
+            !up_lo(b.attn_wk,   block_blob_layout_.attn_wk,   sc.attn_wk) ||
+            !up_lo(b.attn_wv,   block_blob_layout_.attn_wv,   sc.attn_wv) ||
+            !up_lo(b.attn_gate, block_blob_layout_.attn_gate, sc.attn_gate) ||
+            !up_lo(b.attn_wo,   block_blob_layout_.attn_wo,   sc.attn_wo) ||
+            !up_lo(b.mlp_gate,  block_blob_layout_.mlp_gate,  sc.mlp_gate) ||
+            !up_lo(b.mlp_up,    block_blob_layout_.mlp_up,    sc.mlp_up) ||
+            !up_lo(b.mlp_down,  block_blob_layout_.mlp_down,  sc.mlp_down)) {
+            cleanup_load_temps(); unload(); return false;
+        }
+
+        auto up_norm = [&](const std::string& name, size_t off) {
+            const TensorInfo* ti = sf.find(name);
+            cudaMemcpyAsync(blob + off, sf.data_ptr(*ti), static_cast<size_t>(ti->nbytes()),
+                            cudaMemcpyHostToDevice, load_stream);
+        };
+        up_norm(b.prenorm_scale,  block_blob_layout_.prenorm_scale_off);
+        up_norm(b.postnorm_scale, block_blob_layout_.postnorm_scale_off);
+        up_norm(b.qnorm_scale,    block_blob_layout_.qnorm_scale_off);
+        up_norm(b.knorm_scale,    block_blob_layout_.knorm_scale_off);
+        up_norm(b.mod_lin,        block_blob_layout_.mod_lin_off);
+
+        dev_blocks_.push_back(materialize_block_view(blob, block_blob_layout_, sc));
+    }
+
+    // 7. Pack streamed DiT blocks [R .. N_blocks-1] into pinned host memory (overlapped with GPU H2D above!)
+    for (int i = R; i < N_blocks; ++i) {
+        const Krea2BlockDesc& b = blocks_[i];
+        BlockScalarScales& sc = block_scales_[i];
+        uint8_t* h_blob = pinned_stream_blocks_.data() + static_cast<size_t>(i - R) * single_blk_bytes;
+
+        auto pack_lo_host = [&](const LinearWeightDesc& d, const LinearBlobOffsets& lo, float& w_sc) -> bool {
+            const std::string canon = strip_weight_suffix(d.weight_name);
+            const bool layer_has_lora = active_lora_merge && (lora_bundle.find_deltas(canon) != nullptr);
+
+            const TensorInfo* tw = sf.find(d.weight_name);
+            if (!layer_has_lora) {
+                std::memcpy(h_blob + lo.weight_off, sf.data_ptr(*tw), lo.weight_bytes);
+                if (d.format == QuantFormat::NVFP4) {
+                    const TensorInfo* ts = sf.find(d.scale_name);
+                    const size_t s_lin_nb = static_cast<size_t>(ts->nbytes());
+                    if (s_lin_nb == lo.scale_bytes) {
+                        std::memcpy(h_blob + lo.scale_off, sf.data_ptr(*ts), lo.scale_bytes);
+                    } else {
+                        swizzle_nvfp4_scales_host(sf.data_ptr(*ts), h_blob + lo.scale_off, d.out_features, d.in_features);
+                    }
+                } else if (d.format == QuantFormat::FP8_E4M3) {
+                    std::memcpy(h_blob + lo.scale_off, &w_sc, sizeof(float));
+                }
+                return true;
+            }
+
+            // GPU Weight-Space LoRA Merge + Re-Quantize -> D2H into pinned host blob
+            auto tm0 = std::chrono::high_resolution_clock::now();
+            const size_t numel = static_cast<size_t>(d.out_features) * static_cast<size_t>(d.in_features);
+            if (d.format == QuantFormat::BF16) {
+                cudaMemcpyAsync(d_merge_w, sf.data_ptr(*tw), lo.weight_bytes, cudaMemcpyHostToDevice, load_stream);
+                if (!apply_lora_deltas_bf16(canon, d_merge_w, d.out_features, d.in_features)) return false;
+                cudaMemcpyAsync(h_blob + lo.weight_off, d_merge_w, lo.weight_bytes, cudaMemcpyDeviceToHost, load_stream);
+                cudaStreamSynchronize(load_stream);
+            } else if (d.format == QuantFormat::FP8_E4M3) {
+                cudaMemcpyAsync(d_stream_w, sf.data_ptr(*tw), lo.weight_bytes, cudaMemcpyHostToDevice, load_stream);
+                dequant_fp8_e4m3_to_bf16_gpu(d_stream_w, w_sc, d_merge_w, numel, load_stream);
+                if (!apply_lora_deltas_bf16(canon, d_merge_w, d.out_features, d.in_features)) return false;
+                quantize_bf16_to_fp8_e4m3_gpu(
+                    d_merge_w, reinterpret_cast<__nv_fp8_e4m3*>(d_stream_w),
+                    d_amax, d_fp8_scale, numel, load_stream);
+                float new_scale = 1.0f;
+                cudaMemcpyAsync(h_blob + lo.weight_off, d_stream_w, lo.weight_bytes, cudaMemcpyDeviceToHost, load_stream);
+                cudaMemcpyAsync(&new_scale, d_fp8_scale, sizeof(float), cudaMemcpyDeviceToHost, load_stream);
+                cudaStreamSynchronize(load_stream);
+                w_sc = new_scale;
+                std::memcpy(h_blob + lo.scale_off, &new_scale, sizeof(float));
+            } else if (d.format == QuantFormat::NVFP4) {
+                cudaMemcpyAsync(d_stream_w, sf.data_ptr(*tw), lo.weight_bytes, cudaMemcpyHostToDevice, load_stream);
+                const TensorInfo* ts = sf.find(d.scale_name);
+                const size_t s_lin_nb = static_cast<size_t>(ts->nbytes());
+                if (s_lin_nb == lo.scale_bytes) {
+                    cudaMemcpyAsync(d_stream_sf, sf.data_ptr(*ts), lo.scale_bytes, cudaMemcpyHostToDevice, load_stream);
+                } else {
+                    cudaMemcpyAsync(d_sf_staging, sf.data_ptr(*ts), s_lin_nb, cudaMemcpyHostToDevice, load_stream);
+                    swizzle_nvfp4_scales_gpu(d_sf_staging, d_stream_sf, d.out_features, d.in_features, load_stream);
+                }
+                dequant_nvfp4_to_bf16_gpu(
+                    d_stream_w, d_stream_sf, w_sc, d_merge_w,
+                    d.out_features, d.in_features, load_stream, /*swizzled_scales=*/true);
+                if (!apply_lora_deltas_bf16(canon, d_merge_w, d.out_features, d.in_features)) return false;
+                compute_amax_bf16_gpu(d_merge_w, d_amax, numel, load_stream);
+                float h_amax = 0.0f;
+                cudaMemcpyAsync(&h_amax, d_amax, sizeof(float), cudaMemcpyDeviceToHost, load_stream);
+                cudaStreamSynchronize(load_stream);
+                const float new_scale_2 = std::max(h_amax / (6.0f * 448.0f), 1e-12f);
+                quantize_bf16_to_nvfp4_vec16(
+                    d_merge_w, d_stream_w, d_stream_sf, d.out_features, d.in_features, new_scale_2, load_stream);
+                cudaMemcpyAsync(h_blob + lo.weight_off, d_stream_w, lo.weight_bytes, cudaMemcpyDeviceToHost, load_stream);
+                cudaMemcpyAsync(h_blob + lo.scale_off, d_stream_sf, lo.scale_bytes, cudaMemcpyDeviceToHost, load_stream);
+                cudaStreamSynchronize(load_stream);
+                w_sc = new_scale_2;
+            }
+            auto tm1 = std::chrono::high_resolution_clock::now();
+            lora_merge_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+            return true;
+        };
+        if (!pack_lo_host(b.attn_wq,   block_blob_layout_.attn_wq,   sc.attn_wq) ||
+            !pack_lo_host(b.attn_wk,   block_blob_layout_.attn_wk,   sc.attn_wk) ||
+            !pack_lo_host(b.attn_wv,   block_blob_layout_.attn_wv,   sc.attn_wv) ||
+            !pack_lo_host(b.attn_gate, block_blob_layout_.attn_gate, sc.attn_gate) ||
+            !pack_lo_host(b.attn_wo,   block_blob_layout_.attn_wo,   sc.attn_wo) ||
+            !pack_lo_host(b.mlp_gate,  block_blob_layout_.mlp_gate,  sc.mlp_gate) ||
+            !pack_lo_host(b.mlp_up,    block_blob_layout_.mlp_up,    sc.mlp_up) ||
+            !pack_lo_host(b.mlp_down,  block_blob_layout_.mlp_down,  sc.mlp_down)) {
+            cleanup_load_temps(); unload(); return false;
+        }
+
+        auto pack_norm_host = [&](const std::string& name, size_t off) {
+            const TensorInfo* ti = sf.find(name);
+            std::memcpy(h_blob + off, sf.data_ptr(*ti), static_cast<size_t>(ti->nbytes()));
+        };
+        pack_norm_host(b.prenorm_scale,  block_blob_layout_.prenorm_scale_off);
+        pack_norm_host(b.postnorm_scale, block_blob_layout_.postnorm_scale_off);
+        pack_norm_host(b.qnorm_scale,    block_blob_layout_.qnorm_scale_off);
+        pack_norm_host(b.knorm_scale,    block_blob_layout_.knorm_scale_off);
+        pack_norm_host(b.mod_lin,        block_blob_layout_.mod_lin_off);
+    }
+
+    cerr = cudaStreamSynchronize(load_stream);
+    auto t_merge_wall1 = std::chrono::high_resolution_clock::now();
+    cleanup_load_temps();
+    if (cerr != cudaSuccess) {
+        if (err_out) *err_out = std::string("load_weights stream sync failed: ") + cudaGetErrorString(cerr);
+        unload();
+        return false;
+    }
+
+    if (has_loras) {
+        last_lora_merge_ms_ = lora_merge_ms;
+        const double total_upload_merge_ms =
+            std::chrono::duration<double, std::milli>(t_merge_wall1 - t_merge_wall0).count();
+        std::printf("[LoRA] Merged %zu LoRA(s): %zu/%zu pairs matched (%zu layers updated) | merge=%.1f ms (upload+merge=%.1f ms, 0 ms inference overhead)\n",
+                    lora_bundle.num_loras(),
+                    lora_bundle.total_pairs_matched(),
+                    lora_bundle.total_pairs_matched() + lora_bundle.total_pairs_unmatched(),
+                    lora_layers_merged,
+                    lora_merge_ms,
+                    total_upload_merge_ms);
+    }
+
+    auto t1 = std::chrono::high_resolution_clock::now();
+    if (load_ms_out) {
+        *load_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+    return true;
+}
+
+bool Krea2DitEngine::load_nvfp4_weights(
+    const std::string& safetensors_path,
+    WddmVramBudget* budget,
+    double* load_ms_out,
+    std::string* err_out) {
+    return load_weights(safetensors_path, budget, -1, load_ms_out, err_out);
+}
+
+bool Krea2DitEngine::ensure_arena(size_t required_bytes, std::string* err_out) {
+    if (arena_.capacity() >= required_bytes) return true;
+    return arena_.init(required_bytes, budget_, err_out);
+}
+
+bool Krea2DitEngine::linear_bf16_in(
+    int M,
+    const __nv_bfloat16* d_in,
+    const DeviceLinear& w,
+    __nv_bfloat16* d_dequant_scratch,
+    __nv_bfloat16* d_out,
+    cudaStream_t stream,
+    std::string* err_out) {
+    if (w.format == QuantFormat::BF16) {
+        return cublas_lt_.gemm_bf16(
+            M, w.out_features, w.in_features,
+            d_in, reinterpret_cast<const __nv_bfloat16*>(w.weight), d_out,
+            1.0f, 0.0f, nullptr, stream, err_out);
+    }
+    if (w.format == QuantFormat::FP8_E4M3) {
+        const size_t numel = static_cast<size_t>(w.out_features) * static_cast<size_t>(w.in_features);
+        dequant_fp8_e4m3_to_bf16_gpu(
+            w.weight, w.weight_scale, d_dequant_scratch, numel, stream);
+        return cublas_lt_.gemm_bf16(
+            M, w.out_features, w.in_features,
+            d_in, d_dequant_scratch, d_out,
+            1.0f, 0.0f, nullptr, stream, err_out);
+    }
+    dequant_nvfp4_to_bf16_gpu(
+        w.weight, w.scale_swizzled, w.weight_scale, d_dequant_scratch,
+        w.out_features, w.in_features, stream, /*swizzled_scales=*/true);
+    return cublas_lt_.gemm_bf16(
+        M, w.out_features, w.in_features,
+        d_in, d_dequant_scratch, d_out,
+        1.0f, 0.0f, nullptr, stream, err_out);
+}
+
+bool Krea2DitEngine::run_txtfusion_block(
+    const DeviceBlock& blk,
+    __nv_bfloat16* d_x,
+    int batch_size,
+    int seq_len,
+    __nv_bfloat16* d_h,
+    __nv_bfloat16* d_q,
+    __nv_bfloat16* d_k,
+    __nv_bfloat16* d_v,
+    __nv_bfloat16* d_agate,
+    __nv_bfloat16* d_aout,
+    __nv_bfloat16* d_wo,
+    __nv_bfloat16* d_mgate,
+    __nv_bfloat16* d_mup,
+    __nv_bfloat16* d_dequant_w,
+    cudaStream_t stream,
+    std::string* err_out) {
+    const int total_tokens = batch_size * seq_len;
+    const int D = config_.text_hidden_dim;       // 2560
+    const int I = config_.txtfusion_ffn_hidden;  // 6912
+    const int H = config_.txtfusion_num_heads;   // 20
+    const int Hd = config_.head_dim;             // 128
+    const float eps = config_.rms_norm_eps;      // 1e-5f
+
+    // 1. Pre-norm (scale + 1, no AdaLN modulation)
+    fused_rmsnorm_adaln_bf16(d_x, blk.prenorm_scale, nullptr, nullptr, d_h,
+                             total_tokens, D, true, eps, stream, /*add_one=*/true);
+
+    // 2. Q, K, V, Gate (BF16 / dequant+BF16 for exact prompt precision and arbitrary L_txt)
+    if (!linear_bf16_in(total_tokens, d_h, blk.attn_wq,   d_dequant_w, d_q,     stream, err_out)) return false;
+    if (!linear_bf16_in(total_tokens, d_h, blk.attn_wk,   d_dequant_w, d_k,     stream, err_out)) return false;
+    if (!linear_bf16_in(total_tokens, d_h, blk.attn_wv,   d_dequant_w, d_v,     stream, err_out)) return false;
+    if (!linear_bf16_in(total_tokens, d_h, blk.attn_gate, d_dequant_w, d_agate, stream, err_out)) return false;
+
+    // 3. Per-head QK-Norm (scale + 1, NO RoPE -> pos_ids = nullptr)
+    fused_qk_norm_rope3d_bf16(d_q, d_k, blk.qnorm_scale, blk.knorm_scale, nullptr,
+                              total_tokens, H, H, Hd,
+                              config_.axes_dims_rope[0], config_.axes_dims_rope[1], config_.axes_dims_rope[2],
+                              config_.rope_theta, eps, true, stream, /*add_one=*/true);
+
+    // 4. FlashAttention (MHA, non-causal)
+    flash_attn_bf16(d_q, d_k, d_v, d_aout, batch_size, seq_len, H, H, Hd, seq_len, false, 0.0f, stream);
+
+    // 5. Sigmoid Gate + wo + residual
+    fused_sigmoid_gate_bf16(d_agate, d_aout, d_aout, static_cast<size_t>(total_tokens) * D, stream);
+    if (!linear_bf16_in(total_tokens, d_aout, blk.attn_wo, d_dequant_w, d_wo, stream, err_out)) return false;
+    vec_add_bf16(d_x, d_wo, d_x, static_cast<size_t>(total_tokens) * D, stream);
+
+    // 6. Post-norm + SwiGLU MLP + residual
+    fused_rmsnorm_adaln_bf16(d_x, blk.postnorm_scale, nullptr, nullptr, d_h,
+                             total_tokens, D, true, eps, stream, /*add_one=*/true);
+    if (!linear_bf16_in(total_tokens, d_h, blk.mlp_gate, d_dequant_w, d_mgate, stream, err_out)) return false;
+    if (!linear_bf16_in(total_tokens, d_h, blk.mlp_up,   d_dequant_w, d_mup,   stream, err_out)) return false;
+    fused_swiglu_bf16(d_mgate, d_mup, d_mgate, static_cast<size_t>(total_tokens) * I, stream);
+    if (!linear_bf16_in(total_tokens, d_mgate, blk.mlp_down, d_dequant_w, d_wo, stream, err_out)) return false;
+    vec_add_bf16(d_x, d_wo, d_x, static_cast<size_t>(total_tokens) * D, stream);
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// TextFusion + txtmlp (run ONCE per prompt & cached!)
+// ---------------------------------------------------------------------------
+bool Krea2DitEngine::encode_txtfusion(
+    const __nv_bfloat16* d_hiddens_L_12_2560,
+    int L_txt,
+    __nv_bfloat16* d_cached_ctx_out,
+    cudaStream_t stream,
+    std::string* err_out) {
+    if (!is_loaded()) {
+        if (err_out) *err_out = "Krea2DitEngine weights not loaded";
+        return false;
+    }
+    if (L_txt <= 0) {
+        if (err_out) *err_out = "L_txt must be > 0";
+        return false;
+    }
+
+    const int D = config_.text_hidden_dim;       // 2560
+    const int I = config_.txtfusion_ffn_hidden;  // 6912
+    const int H = config_.hidden_size;           // 6144
+    const int lw_toks = L_txt * config_.num_text_layers; // L_txt * 12
+
+    const size_t dequant_elems = static_cast<size_t>(std::max(D, I)) * static_cast<size_t>(D);
+    const size_t need_bytes =
+        (static_cast<size_t>(lw_toks) * (8ULL * D + 2ULL * I) +
+         static_cast<size_t>(L_txt) * (2ULL * D + H) +
+         dequant_elems) * sizeof(__nv_bfloat16) + 16ULL * 1024ULL * 1024ULL;
+    if (!ensure_arena(std::max(need_bytes, 256ULL * 1024ULL * 1024ULL), err_out)) {
+        return false;
+    }
+
+    VramArena::Scope scope(arena_);
+    __nv_bfloat16* d_x_lw      = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(lw_toks) * D);
+    __nv_bfloat16* d_h         = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(lw_toks) * D);
+    __nv_bfloat16* d_q         = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(lw_toks) * D);
+    __nv_bfloat16* d_k         = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(lw_toks) * D);
+    __nv_bfloat16* d_v         = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(lw_toks) * D);
+    __nv_bfloat16* d_agate     = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(lw_toks) * D);
+    __nv_bfloat16* d_aout      = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(lw_toks) * D);
+    __nv_bfloat16* d_wo        = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(lw_toks) * D);
+    __nv_bfloat16* d_mgate     = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(lw_toks) * I);
+    __nv_bfloat16* d_mup       = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(lw_toks) * I);
+    __nv_bfloat16* d_x_ref     = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_txt) * D);
+    __nv_bfloat16* d_txt_mid   = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_txt) * H);
+    __nv_bfloat16* d_dequant_w = arena_.allocate_typed<__nv_bfloat16>(dequant_elems);
+
+    cudaMemcpyAsync(d_x_lw, d_hiddens_L_12_2560,
+                    static_cast<size_t>(lw_toks) * D * sizeof(__nv_bfloat16),
+                    cudaMemcpyDeviceToDevice, stream);
+
+    // 1. Layerwise blocks: self-attention over the 12 layers per token (B = L_txt, L = 12)
+    for (const auto& blk : dev_txt_layerwise_) {
+        if (!run_txtfusion_block(blk, d_x_lw, L_txt, config_.num_text_layers,
+                                 d_h, d_q, d_k, d_v, d_agate, d_aout, d_wo, d_mgate, d_mup,
+                                 d_dequant_w, stream, err_out)) {
+            return false;
+        }
+    }
+
+    // 2. Projector: [L_txt, 12, D] -> [L_txt, D]
+    txtfusion_project_layers_bf16(d_x_lw, dev_resident_.txtfusion_projector, d_x_ref, L_txt, D, stream);
+
+    // 3. Refiner blocks: self-attention across L_txt tokens (B = 1, L = L_txt)
+    for (const auto& blk : dev_txt_refiner_) {
+        if (!run_txtfusion_block(blk, d_x_ref, 1, L_txt,
+                                 d_h, d_q, d_k, d_v, d_agate, d_aout, d_wo, d_mgate, d_mup,
+                                 d_dequant_w, stream, err_out)) {
+            return false;
+        }
+    }
+
+    // 4. txtmlp: RMSNorm(D, scale+1) -> txtmlp.1 (D->H) + GELU_tanh -> txtmlp.3 (H->H)
+    fused_rmsnorm_adaln_bf16(d_x_ref, dev_resident_.txtmlp_0_scale, nullptr, nullptr, d_h,
+                             L_txt, D, true, config_.rms_norm_eps, stream, /*add_one=*/true);
+    if (!cublas_lt_.gemm_bf16(L_txt, H, D, d_h, dev_resident_.txtmlp_1.weight, d_txt_mid,
+                              1.0f, 0.0f, nullptr, stream, err_out)) {
+        return false;
+    }
+    add_bias_bf16(d_txt_mid, dev_resident_.txtmlp_1.bias, d_txt_mid, L_txt, H, /*apply_gelu_tanh=*/true, stream);
+
+    if (!cublas_lt_.gemm_bf16(L_txt, H, H, d_txt_mid, dev_resident_.txtmlp_3.weight, d_cached_ctx_out,
+                              1.0f, 0.0f, nullptr, stream, err_out)) {
+        return false;
+    }
+    add_bias_bf16(d_cached_ctx_out, dev_resident_.txtmlp_3.bias, d_cached_ctx_out, L_txt, H, /*apply_gelu_tanh=*/false, stream);
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Main DiT Step Execution (supports NVFP4/FP8/BF16, Hybrid Streaming, & CUDA Graph)
+// ---------------------------------------------------------------------------
+Krea2DitEngine::StepWorkspace Krea2DitEngine::alloc_step_workspace(int L_img, int L_pad, bool need_dequant) {
+    const int H = config_.hidden_size;      // 6144
+    const int KV = config_.kv_dim();        // 1536
+    const int I = config_.ffn_hidden_size;  // 16384
+    const int max_in = std::max(H, I);
+    const size_t patch_ch = static_cast<size_t>(config_.in_channels);
+
+    StepWorkspace ws;
+    ws.d_t          = arena_.allocate_typed<float>(1);
+    ws.d_dt         = arena_.allocate_typed<float>(1);
+    ws.d_pos_ids    = arena_.allocate_typed<int32_t>(static_cast<size_t>(L_pad) * 3ULL);
+    ws.d_rope_cos   = arena_.allocate_typed<float>(static_cast<size_t>(L_pad) * static_cast<size_t>(config_.head_dim / 2));
+    ws.d_rope_sin   = arena_.allocate_typed<float>(static_cast<size_t>(L_pad) * static_cast<size_t>(config_.head_dim / 2));
+    ws.d_temb       = arena_.allocate_typed<__nv_bfloat16>(config_.time_freq_dim);
+    ws.d_tvec1      = arena_.allocate_typed<__nv_bfloat16>(H);
+    ws.d_tvec2      = arena_.allocate_typed<__nv_bfloat16>(H);
+    ws.d_tvec_gelu  = arena_.allocate_typed<__nv_bfloat16>(H);
+    ws.d_tproj      = arena_.allocate_typed<__nv_bfloat16>(config_.mod_chunks * H);
+    ws.d_mod        = arena_.allocate_typed<__nv_bfloat16>(config_.mod_chunks * H);
+    ws.d_last_scale = arena_.allocate_typed<__nv_bfloat16>(H);
+    ws.d_last_shift = arena_.allocate_typed<__nv_bfloat16>(H);
+    ws.d_img_64     = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_img) * patch_ch);
+    ws.d_img_proj   = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_img) * H);
+    ws.d_x          = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_pad) * H);
+    ws.d_h          = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_pad) * H);
+    ws.d_q          = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_pad) * H);
+    ws.d_k          = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_pad) * KV);
+    ws.d_v          = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_pad) * KV);
+    ws.d_agate      = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_pad) * H);
+    ws.d_aout       = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_pad) * H);
+    ws.d_wo         = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_pad) * H);
+    ws.d_mgate      = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_pad) * I);
+    ws.d_mup        = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(L_pad) * I);
+
+    if (loaded_format_ == QuantFormat::NVFP4) {
+        ws.d_act_fp4 = arena_.allocate_typed<uint8_t>(static_cast<size_t>(L_pad) * static_cast<size_t>((max_in + 1) / 2));
+        ws.d_act_sf  = arena_.allocate_typed<uint8_t>(nvfp4_swizzled_scale_size(L_pad, max_in));
+    } else if (loaded_format_ == QuantFormat::FP8_E4M3) {
+        ws.d_act_fp8   = arena_.allocate_typed<__nv_fp8_e4m3>(static_cast<size_t>(L_pad) * max_in);
+        ws.d_act_amax  = arena_.allocate_typed<float>(1);
+        ws.d_act_scale = arena_.allocate_typed<float>(1);
+    }
+    if (need_dequant && loaded_format_ != QuantFormat::BF16) {
+        ws.d_dequant_w = arena_.allocate_typed<__nv_bfloat16>(static_cast<size_t>(H) * max_in);
+    }
+    return ws;
+}
+
+bool Krea2DitEngine::emit_step_kernels(
+    float* d_latent_f32,
+    const __nv_bfloat16* d_cached_ctx,
+    float* d_vel_f32_out,
+    int L_txt,
+    int H_lat,
+    int W_lat,
+    int L_img,
+    int L_total,
+    int L_pad,
+    Fp4Mode fp4_mode,
+    bool apply_euler_inplace,
+    const StepWorkspace& ws,
+    cudaStream_t stream,
+    std::string* err_out,
+    bool use_fp8_attn,
+    std::vector<std::pair<cudaEvent_t, cudaEvent_t>>* dma_events) {
+    const int H = config_.hidden_size;          // 6144
+    const int I = config_.ffn_hidden_size;      // 16384
+    const int Hq = config_.num_attention_heads; // 48
+    const int Hkv = config_.num_kv_heads;       // 12
+    const int Hd = config_.head_dim;            // 128
+    const float eps = config_.rms_norm_eps;     // 1e-5f
+    constexpr float kActGlobalScale = 0.25f;
+
+    const int total_blocks = static_cast<int>(blocks_.size());
+    const int R = num_resident_blocks_;
+    const int S = total_blocks - R;
+
+    auto kick_prefetch = [&](int slot, int blk_idx) -> bool {
+        const uint8_t* src = pinned_stream_blocks_.data() +
+                             static_cast<size_t>(blk_idx - R) * block_blob_layout_.total_bytes;
+        cudaEvent_t ev0 = nullptr;
+        cudaEvent_t ev1 = nullptr;
+        if (dma_events) {
+            cudaEventCreate(&ev0);
+            cudaEventCreate(&ev1);
+        }
+        if (!streamer_.prefetch_async(slot, src, block_blob_layout_.total_bytes, err_out, ev0, ev1)) {
+            if (ev0) cudaEventDestroy(ev0);
+            if (ev1) cudaEventDestroy(ev1);
+            return false;
+        }
+        if (dma_events) {
+            dma_events->emplace_back(ev0, ev1);
+        }
+        return true;
+    };
+
+    // Kick off async H2D prefetch of first streamed block R into slot 0 BEFORE prelude & resident blocks 0..R-1!
+    if (S > 0) {
+        if (!kick_prefetch(0, R)) return false;
+    }
+
+    // Optional exact GPU per-op profiler (enable with FK_PROFILE_STEP=1; skipped during CUDA Graph capture)
+    bool do_prof = false;
+    if (std::getenv("FK_PROFILE_STEP") != nullptr) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+            do_prof = true;
+        }
+    }
+    struct ProfSpan {
+        const char* cat;
+        cudaEvent_t ev0;
+        cudaEvent_t ev1;
+    };
+    std::vector<ProfSpan> prof_spans;
+    if (do_prof) prof_spans.reserve(512);
+    auto prof_begin = [&](const char* cat) {
+        if (!do_prof) return;
+        ProfSpan sp{cat, nullptr, nullptr};
+        cudaEventCreate(&sp.ev0);
+        cudaEventCreate(&sp.ev1);
+        cudaEventRecord(sp.ev0, stream);
+        prof_spans.push_back(sp);
+    };
+    auto prof_end = [&]() {
+        if (!do_prof || prof_spans.empty()) return;
+        cudaEventRecord(prof_spans.back().ev1, stream);
+    };
+    auto prof_finish_and_print = [&]() {
+        if (!do_prof) return;
+        cudaStreamSynchronize(stream);
+        std::vector<std::string> order;
+        std::unordered_map<std::string, std::pair<double, int>> agg;
+        double total_ms = 0.0;
+        for (auto& sp : prof_spans) {
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, sp.ev0, sp.ev1);
+            cudaEventDestroy(sp.ev0);
+            cudaEventDestroy(sp.ev1);
+            auto it = agg.find(sp.cat);
+            if (it == agg.end()) {
+                order.emplace_back(sp.cat);
+                agg.emplace(sp.cat, std::make_pair(static_cast<double>(ms), 1));
+            } else {
+                it->second.first += static_cast<double>(ms);
+                it->second.second += 1;
+            }
+            total_ms += static_cast<double>(ms);
+        }
+        std::printf("\n  === [FK_PROFILE_STEP] Exact GPU Per-Op Breakdown (L_pad=%d, L_total=%d, fmt=%s, mode=%s) ===\n",
+                    L_pad, L_total, quant_format_name(loaded_format_), fp4_mode_name(fp4_mode));
+        for (const auto& k : order) {
+            const auto& v = agg[k];
+            std::printf("    %-26s : %7.3f ms (%5.1f%%) [%3d calls, %6.3f ms/call]\n",
+                        k.c_str(), v.first, (total_ms > 0.0 ? 100.0 * v.first / total_ms : 0.0),
+                        v.second, v.first / v.second);
+        }
+        std::printf("    ------------------------------------------------------------------------\n");
+        std::printf("    %-26s : %7.3f ms (100.0%%)\n\n", "SUM OF MEASURED OPS", total_ms);
+    };
+
+    // 1. Timestep embedding -> tmlp -> tproj
+    prof_begin("prelude");
+    timestep_embedding_bf16(ws.d_t, ws.d_temb, stream);
+    if (!cublas_lt_.gemm_bf16(1, H, config_.time_freq_dim, ws.d_temb, dev_resident_.tmlp_0.weight, ws.d_tvec1,
+                              1.0f, 0.0f, nullptr, stream, err_out)) return false;
+    add_bias_bf16(ws.d_tvec1, dev_resident_.tmlp_0.bias, ws.d_tvec1, 1, H, /*apply_gelu_tanh=*/true, stream);
+
+    if (!cublas_lt_.gemm_bf16(1, H, H, ws.d_tvec1, dev_resident_.tmlp_2.weight, ws.d_tvec2,
+                              1.0f, 0.0f, nullptr, stream, err_out)) return false;
+    add_bias_bf16(ws.d_tvec2, dev_resident_.tmlp_2.bias, ws.d_tvec2, 1, H, /*apply_gelu_tanh=*/false, stream);
+
+    gelu_tanh_bf16(ws.d_tvec2, ws.d_tvec_gelu, H, stream);
+    if (!cublas_lt_.gemm_bf16(1, config_.mod_chunks * H, H, ws.d_tvec_gelu, dev_resident_.tproj_1.weight, ws.d_tproj,
+                              1.0f, 0.0f, nullptr, stream, err_out)) return false;
+    add_bias_bf16(ws.d_tproj, dev_resident_.tproj_1.bias, ws.d_tproj, 1, config_.mod_chunks * H, false, stream);
+
+    // 2. Patchify latent -> first linear -> concat [ctx, img, zero-pad]
+    patchify_f32_to_bf16(d_latent_f32, ws.d_img_64, H_lat, W_lat, stream);
+    if (!cublas_lt_.gemm_bf16(L_img, H, config_.in_channels, ws.d_img_64, dev_resident_.first.weight, ws.d_img_proj,
+                              1.0f, 0.0f, nullptr, stream, err_out)) return false;
+    add_bias_bf16(ws.d_img_proj, dev_resident_.first.bias, ws.d_img_proj, L_img, H, false, stream);
+
+    concat_ctx_img_pad_bf16(d_cached_ctx, L_txt, ws.d_img_proj, L_img, ws.d_x, L_pad, H, stream);
+    prof_end();
+
+    const bool dbg_first = (std::getenv("FK_DEBUG_STEP") != nullptr);
+    auto dump_bf16 = [&](const char* tag, const __nv_bfloat16* ptr, size_t n) {
+        if (!dbg_first) return;
+        cudaStreamSynchronize(stream);
+        size_t m = std::min<size_t>(n, 65536);
+        std::vector<uint16_t> h(m);
+        cudaMemcpy(h.data(), ptr, m * 2, cudaMemcpyDeviceToHost);
+        double sq = 0.0, sum = 0.0, mx = 0.0;
+        int bad = 0;
+        for (uint16_t u : h) {
+            uint32_t bits = static_cast<uint32_t>(u) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &bits, 4);
+            if (!std::isfinite(f)) ++bad;
+            else { sum += f; sq += static_cast<double>(f) * f; if (std::fabs(f) > mx) mx = std::fabs(f); }
+        }
+        std::printf("  [DBG %-16s] mean=%.4f rms=%.4f amax=%.4f bad=%d\n",
+                    tag, sum / static_cast<double>(m), std::sqrt(sq / static_cast<double>(m)), mx, bad);
+    };
+    if (dbg_first) {
+        dump_bf16("temb", ws.d_temb, 256);
+        dump_bf16("tvec2", ws.d_tvec2, H);
+        dump_bf16("tproj", ws.d_tproj, static_cast<size_t>(config_.mod_chunks) * H);
+        dump_bf16("ctx", d_cached_ctx, static_cast<size_t>(L_txt) * H);
+        dump_bf16("img_proj", ws.d_img_proj, static_cast<size_t>(L_img) * H);
+    }
+
+    auto run_proj_nvfp4 = [&](const __nv_bfloat16* d_in_bf16,
+                              const uint8_t* d_in_fp4,
+                              const uint8_t* d_in_sf,
+                              const DeviceLinear& w,
+                              __nv_bfloat16* d_out) -> bool {
+        if ((fp4_mode == Fp4Mode::MixedRespectMetadata && w.full_precision_matmul) ||
+            w.format != QuantFormat::NVFP4) {
+            return linear_bf16_in(L_pad, d_in_bf16, w, ws.d_dequant_w, d_out, stream, err_out);
+        }
+        return cublas_lt_.gemm_nvfp4(
+            L_pad, w.out_features, w.in_features,
+            d_in_fp4, d_in_sf,
+            w.weight, w.scale_swizzled,
+            d_out,
+            kActGlobalScale * w.weight_scale,
+            0.0f, nullptr, stream, err_out);
+    };
+
+    auto run_proj_fp8 = [&](const __nv_bfloat16* d_in_bf16,
+                            const __nv_fp8_e4m3* d_in_fp8,
+                            const DeviceLinear& w,
+                            __nv_bfloat16* d_out) -> bool {
+        if ((fp4_mode == Fp4Mode::MixedRespectMetadata && w.full_precision_matmul) ||
+            w.format != QuantFormat::FP8_E4M3) {
+            return linear_bf16_in(L_pad, d_in_bf16, w, ws.d_dequant_w, d_out, stream, err_out);
+        }
+        const float* d_w_scale = reinterpret_cast<const float*>(w.scale_swizzled);
+        return cublas_lt_.gemm_fp8_e4m3(
+            L_pad, w.out_features, w.in_features,
+            d_in_fp8, reinterpret_cast<const __nv_fp8_e4m3*>(w.weight),
+            ws.d_act_scale, d_w_scale,
+            d_out, 1.0f, stream, err_out);
+    };
+
+    // 3. N_blocks Single-Stream DiT Blocks (Resident [0..R-1] + Double-Buffered Streamed [R..N-1])
+    for (int i = 0; i < total_blocks; ++i) {
+        DeviceBlock streamed_blk_view{};
+        const bool is_streamed = (i >= R);
+        const int slot = is_streamed ? ((i - R) & 1) : -1;
+
+        if (is_streamed) {
+            // Overlap H2D DMA of block (i + 1) into alternate slot while compute_stream consumes block i
+            if (i + 1 < total_blocks) {
+                if (!kick_prefetch(slot ^ 1, i + 1)) return false;
+            }
+            uint8_t* slot_ptr = static_cast<uint8_t*>(streamer_.acquire_for_compute(slot, stream));
+            streamed_blk_view = materialize_block_view(slot_ptr, block_blob_layout_, block_scales_[i]);
+        }
+
+        const DeviceBlock& blk = is_streamed ? streamed_blk_view : dev_blocks_[i];
+
+        // Exact modulation order: (prescale, preshift, pregate, postscale, postshift, postgate)
+        prof_begin("mod_add");
+        vec_add_bf16(ws.d_tproj, blk.mod_lin, ws.d_mod, static_cast<size_t>(config_.mod_chunks) * H, stream);
+        prof_end();
+        const __nv_bfloat16* prescale  = ws.d_mod + 0 * H;
+        const __nv_bfloat16* preshift  = ws.d_mod + 1 * H;
+        const __nv_bfloat16* pregate   = ws.d_mod + 2 * H;
+        const __nv_bfloat16* postscale = ws.d_mod + 3 * H;
+        const __nv_bfloat16* postshift = ws.d_mod + 4 * H;
+        const __nv_bfloat16* postgate  = ws.d_mod + 5 * H;
+
+        if (loaded_format_ == QuantFormat::NVFP4) {
+            // --- Blackwell NVFP4 Fast Path (100% Task 1 Fused Kernels) ---
+            if (fp4_mode == Fp4Mode::AllFp4) {
+                prof_begin("rmsnorm_adaln_q");
+                fused_rmsnorm_adaln_quant_nvfp4(ws.d_x, blk.prenorm_scale, prescale, preshift,
+                                                ws.d_act_fp4, ws.d_act_sf, L_pad, H, kActGlobalScale,
+                                                true, eps, stream, /*add_one=*/true);
+                prof_end();
+            } else {
+                prof_begin("rmsnorm_adaln");
+                fused_rmsnorm_adaln_bf16(ws.d_x, blk.prenorm_scale, prescale, preshift, ws.d_h,
+                                         L_pad, H, true, eps, stream, /*add_one=*/true);
+                prof_end();
+                prof_begin("quant_nvfp4_H");
+                quantize_bf16_to_nvfp4_vec16(ws.d_h, ws.d_act_fp4, ws.d_act_sf, L_pad, H, kActGlobalScale, stream);
+                prof_end();
+            }
+
+            prof_begin("gemm_qkv_gate");
+            if (!run_proj_nvfp4(ws.d_h, ws.d_act_fp4, ws.d_act_sf, blk.attn_wq,   ws.d_q))     return false;
+            if (!run_proj_nvfp4(ws.d_h, ws.d_act_fp4, ws.d_act_sf, blk.attn_wk,   ws.d_k))     return false;
+            if (!run_proj_nvfp4(ws.d_h, ws.d_act_fp4, ws.d_act_sf, blk.attn_wv,   ws.d_v))     return false;
+            if (!run_proj_nvfp4(ws.d_h, ws.d_act_fp4, ws.d_act_sf, blk.attn_gate, ws.d_agate)) return false;
+            prof_end();
+
+            prof_begin("qk_norm_rope");
+            fused_qk_norm_rope3d_bf16(
+                ws.d_q, ws.d_k, blk.qnorm_scale, blk.knorm_scale, ws.d_pos_ids,
+                L_pad, Hq, Hkv, Hd,
+                config_.axes_dims_rope[0], config_.axes_dims_rope[1], config_.axes_dims_rope[2],
+                config_.rope_theta, eps, /*interleaved_pairs=*/true, stream, /*add_one=*/true,
+                ws.d_rope_cos, ws.d_rope_sin);
+            prof_end();
+
+            prof_begin(use_fp8_attn ? "flash_attn_fp8" : "flash_attn");
+            if (use_fp8_attn) {
+                flash_attn_fp8_bf16(ws.d_q, ws.d_k, ws.d_v, ws.d_aout, 1, L_pad, Hq, Hkv, Hd, L_total, false, 0.0f, stream);
+            } else {
+                flash_attn_bf16(ws.d_q, ws.d_k, ws.d_v, ws.d_aout, 1, L_pad, Hq, Hkv, Hd, L_total, false, 0.0f, stream);
+            }
+            prof_end();
+
+            if (fp4_mode == Fp4Mode::AllFp4) {
+                prof_begin("sigmoid_gate_q");
+                fused_sigmoid_gate_quant_nvfp4(ws.d_agate, ws.d_aout, ws.d_act_fp4, ws.d_act_sf,
+                                               L_pad, H, kActGlobalScale, stream);
+                prof_end();
+            } else {
+                prof_begin("sigmoid_gate");
+                fused_sigmoid_gate_bf16(ws.d_agate, ws.d_aout, ws.d_aout, static_cast<size_t>(L_pad) * H, stream);
+                prof_end();
+            }
+            prof_begin("gemm_wo");
+            if (!run_proj_nvfp4(ws.d_aout, ws.d_act_fp4, ws.d_act_sf, blk.attn_wo, ws.d_wo)) return false;
+            prof_end();
+            prof_begin("gated_residual");
+            fused_gated_residual_bf16(ws.d_x, pregate, ws.d_wo, ws.d_x, L_pad, H, true, stream);
+            prof_end();
+
+            prof_begin("rmsnorm_adaln_q");
+            fused_rmsnorm_adaln_quant_nvfp4(ws.d_x, blk.postnorm_scale, postscale, postshift,
+                                            ws.d_act_fp4, ws.d_act_sf, L_pad, H, kActGlobalScale,
+                                            true, eps, stream, /*add_one=*/true);
+            prof_end();
+
+            prof_begin("gemm_mlp_gu");
+            if (!run_proj_nvfp4(ws.d_h, ws.d_act_fp4, ws.d_act_sf, blk.mlp_gate, ws.d_mgate)) return false;
+            if (!run_proj_nvfp4(ws.d_h, ws.d_act_fp4, ws.d_act_sf, blk.mlp_up,   ws.d_mup))   return false;
+            prof_end();
+
+            if (fp4_mode == Fp4Mode::AllFp4) {
+                prof_begin("swiglu_q");
+                fused_swiglu_quant_nvfp4(ws.d_mgate, ws.d_mup, ws.d_act_fp4, ws.d_act_sf,
+                                         L_pad, I, kActGlobalScale, stream);
+                prof_end();
+            } else {
+                prof_begin("swiglu");
+                fused_swiglu_bf16(ws.d_mgate, ws.d_mup, ws.d_mgate, static_cast<size_t>(L_pad) * I, stream);
+                prof_end();
+            }
+            prof_begin("gemm_mlp_down");
+            if (!run_proj_nvfp4(ws.d_mgate, ws.d_act_fp4, ws.d_act_sf, blk.mlp_down, ws.d_wo)) return false;
+            prof_end();
+            prof_begin("gated_residual");
+            fused_gated_residual_bf16(ws.d_x, postgate, ws.d_wo, ws.d_x, L_pad, H, true, stream);
+            prof_end();
+        } else if (loaded_format_ == QuantFormat::FP8_E4M3) {
+            // --- Native FP8 E4M3 Tensor Core Path ---
+            prof_begin("rmsnorm_adaln");
+            fused_rmsnorm_adaln_bf16(ws.d_x, blk.prenorm_scale, prescale, preshift, ws.d_h,
+                                     L_pad, H, true, eps, stream, /*add_one=*/true);
+            prof_end();
+            prof_begin("quant_fp8_H");
+            quantize_bf16_to_fp8_e4m3_gpu(ws.d_h, ws.d_act_fp8, ws.d_act_amax, ws.d_act_scale,
+                                          static_cast<size_t>(L_pad) * H, stream);
+            prof_end();
+
+            prof_begin("gemm_qkv_gate");
+            if (!run_proj_fp8(ws.d_h, ws.d_act_fp8, blk.attn_wq,   ws.d_q))     return false;
+            if (!run_proj_fp8(ws.d_h, ws.d_act_fp8, blk.attn_wk,   ws.d_k))     return false;
+            if (!run_proj_fp8(ws.d_h, ws.d_act_fp8, blk.attn_wv,   ws.d_v))     return false;
+            if (!run_proj_fp8(ws.d_h, ws.d_act_fp8, blk.attn_gate, ws.d_agate)) return false;
+            prof_end();
+
+            prof_begin("qk_norm_rope");
+            fused_qk_norm_rope3d_bf16(
+                ws.d_q, ws.d_k, blk.qnorm_scale, blk.knorm_scale, ws.d_pos_ids,
+                L_pad, Hq, Hkv, Hd,
+                config_.axes_dims_rope[0], config_.axes_dims_rope[1], config_.axes_dims_rope[2],
+                config_.rope_theta, eps, /*interleaved_pairs=*/true, stream, /*add_one=*/true,
+                ws.d_rope_cos, ws.d_rope_sin);
+            prof_end();
+
+            prof_begin(use_fp8_attn ? "flash_attn_fp8" : "flash_attn");
+            if (use_fp8_attn) {
+                flash_attn_fp8_bf16(ws.d_q, ws.d_k, ws.d_v, ws.d_aout, 1, L_pad, Hq, Hkv, Hd, L_total, false, 0.0f, stream);
+            } else {
+                flash_attn_bf16(ws.d_q, ws.d_k, ws.d_v, ws.d_aout, 1, L_pad, Hq, Hkv, Hd, L_total, false, 0.0f, stream);
+            }
+            prof_end();
+
+            prof_begin("sigmoid_gate");
+            fused_sigmoid_gate_bf16(ws.d_agate, ws.d_aout, ws.d_aout, static_cast<size_t>(L_pad) * H, stream);
+            prof_end();
+            if (!(fp4_mode == Fp4Mode::MixedRespectMetadata && blk.attn_wo.full_precision_matmul)) {
+                prof_begin("quant_fp8_H");
+                quantize_bf16_to_fp8_e4m3_gpu(ws.d_aout, ws.d_act_fp8, ws.d_act_amax, ws.d_act_scale,
+                                              static_cast<size_t>(L_pad) * H, stream);
+                prof_end();
+            }
+            prof_begin("gemm_wo");
+            if (!run_proj_fp8(ws.d_aout, ws.d_act_fp8, blk.attn_wo, ws.d_wo)) return false;
+            prof_end();
+            prof_begin("gated_residual");
+            fused_gated_residual_bf16(ws.d_x, pregate, ws.d_wo, ws.d_x, L_pad, H, true, stream);
+            prof_end();
+
+            prof_begin("rmsnorm_adaln");
+            fused_rmsnorm_adaln_bf16(ws.d_x, blk.postnorm_scale, postscale, postshift, ws.d_h,
+                                     L_pad, H, true, eps, stream, /*add_one=*/true);
+            prof_end();
+            prof_begin("quant_fp8_H");
+            quantize_bf16_to_fp8_e4m3_gpu(ws.d_h, ws.d_act_fp8, ws.d_act_amax, ws.d_act_scale,
+                                          static_cast<size_t>(L_pad) * H, stream);
+            prof_end();
+
+            prof_begin("gemm_mlp_gu");
+            if (!run_proj_fp8(ws.d_h, ws.d_act_fp8, blk.mlp_gate, ws.d_mgate)) return false;
+            if (!run_proj_fp8(ws.d_h, ws.d_act_fp8, blk.mlp_up,   ws.d_mup))   return false;
+            prof_end();
+
+            prof_begin("swiglu");
+            fused_swiglu_bf16(ws.d_mgate, ws.d_mup, ws.d_mgate, static_cast<size_t>(L_pad) * I, stream);
+            prof_end();
+            if (!(fp4_mode == Fp4Mode::MixedRespectMetadata && blk.mlp_down.full_precision_matmul)) {
+                prof_begin("quant_fp8_I");
+                quantize_bf16_to_fp8_e4m3_gpu(ws.d_mgate, ws.d_act_fp8, ws.d_act_amax, ws.d_act_scale,
+                                              static_cast<size_t>(L_pad) * I, stream);
+                prof_end();
+            }
+            prof_begin("gemm_mlp_down");
+            if (!run_proj_fp8(ws.d_mgate, ws.d_act_fp8, blk.mlp_down, ws.d_wo)) return false;
+            prof_end();
+            prof_begin("gated_residual");
+            fused_gated_residual_bf16(ws.d_x, postgate, ws.d_wo, ws.d_x, L_pad, H, true, stream);
+            prof_end();
+        } else {
+            // --- Direct BF16 Tensor Core Path ---
+            prof_begin("rmsnorm_adaln");
+            fused_rmsnorm_adaln_bf16(ws.d_x, blk.prenorm_scale, prescale, preshift, ws.d_h,
+                                     L_pad, H, true, eps, stream, /*add_one=*/true);
+            prof_end();
+
+            prof_begin("gemm_qkv_gate");
+            if (!linear_bf16_in(L_pad, ws.d_h, blk.attn_wq,   ws.d_dequant_w, ws.d_q,     stream, err_out)) return false;
+            if (!linear_bf16_in(L_pad, ws.d_h, blk.attn_wk,   ws.d_dequant_w, ws.d_k,     stream, err_out)) return false;
+            if (!linear_bf16_in(L_pad, ws.d_h, blk.attn_wv,   ws.d_dequant_w, ws.d_v,     stream, err_out)) return false;
+            if (!linear_bf16_in(L_pad, ws.d_h, blk.attn_gate, ws.d_dequant_w, ws.d_agate, stream, err_out)) return false;
+            prof_end();
+
+            prof_begin("qk_norm_rope");
+            fused_qk_norm_rope3d_bf16(
+                ws.d_q, ws.d_k, blk.qnorm_scale, blk.knorm_scale, ws.d_pos_ids,
+                L_pad, Hq, Hkv, Hd,
+                config_.axes_dims_rope[0], config_.axes_dims_rope[1], config_.axes_dims_rope[2],
+                config_.rope_theta, eps, /*interleaved_pairs=*/true, stream, /*add_one=*/true,
+                ws.d_rope_cos, ws.d_rope_sin);
+            prof_end();
+
+            prof_begin(use_fp8_attn ? "flash_attn_fp8" : "flash_attn");
+            if (use_fp8_attn) {
+                flash_attn_fp8_bf16(ws.d_q, ws.d_k, ws.d_v, ws.d_aout, 1, L_pad, Hq, Hkv, Hd, L_total, false, 0.0f, stream);
+            } else {
+                flash_attn_bf16(ws.d_q, ws.d_k, ws.d_v, ws.d_aout, 1, L_pad, Hq, Hkv, Hd, L_total, false, 0.0f, stream);
+            }
+            prof_end();
+
+            prof_begin("sigmoid_gate");
+            fused_sigmoid_gate_bf16(ws.d_agate, ws.d_aout, ws.d_aout, static_cast<size_t>(L_pad) * H, stream);
+            prof_end();
+            prof_begin("gemm_wo");
+            if (!linear_bf16_in(L_pad, ws.d_aout, blk.attn_wo, ws.d_dequant_w, ws.d_wo, stream, err_out)) return false;
+            prof_end();
+            prof_begin("gated_residual");
+            fused_gated_residual_bf16(ws.d_x, pregate, ws.d_wo, ws.d_x, L_pad, H, true, stream);
+            prof_end();
+
+            prof_begin("rmsnorm_adaln");
+            fused_rmsnorm_adaln_bf16(ws.d_x, blk.postnorm_scale, postscale, postshift, ws.d_h,
+                                     L_pad, H, true, eps, stream, /*add_one=*/true);
+            prof_end();
+
+            prof_begin("gemm_mlp_gu");
+            if (!linear_bf16_in(L_pad, ws.d_h, blk.mlp_gate, ws.d_dequant_w, ws.d_mgate, stream, err_out)) return false;
+            if (!linear_bf16_in(L_pad, ws.d_h, blk.mlp_up,   ws.d_dequant_w, ws.d_mup,   stream, err_out)) return false;
+            prof_end();
+
+            prof_begin("swiglu");
+            fused_swiglu_bf16(ws.d_mgate, ws.d_mup, ws.d_mgate, static_cast<size_t>(L_pad) * I, stream);
+            prof_end();
+            prof_begin("gemm_mlp_down");
+            if (!linear_bf16_in(L_pad, ws.d_mgate, blk.mlp_down, ws.d_dequant_w, ws.d_wo, stream, err_out)) return false;
+            prof_end();
+            prof_begin("gated_residual");
+            fused_gated_residual_bf16(ws.d_x, postgate, ws.d_wo, ws.d_x, L_pad, H, true, stream);
+            prof_end();
+        }
+
+        if (is_streamed) {
+            streamer_.release_after_compute(slot, stream);
+        }
+
+        if (dbg_first && (i == 0 || i == total_blocks / 2 || i == total_blocks - 1)) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "blk%02d_q", i); dump_bf16(buf, ws.d_q, static_cast<size_t>(L_total) * H);
+            std::snprintf(buf, sizeof(buf), "blk%02d_aout", i); dump_bf16(buf, ws.d_aout, static_cast<size_t>(L_total) * H);
+            std::snprintf(buf, sizeof(buf), "blk%02d_wo", i); dump_bf16(buf, ws.d_wo, static_cast<size_t>(L_total) * H);
+            std::snprintf(buf, sizeof(buf), "blk%02d_x_img", i); dump_bf16(buf, ws.d_x + static_cast<size_t>(L_txt) * H, static_cast<size_t>(L_img) * H);
+        }
+    }
+
+    // 4. LastLayer (uses t_vec = ws.d_tvec2, NOT tproj!)
+    prof_begin("epilogue");
+    vec_add_bf16(ws.d_tvec2, dev_resident_.last_mod_lin,     ws.d_last_scale, H, stream);
+    vec_add_bf16(ws.d_tvec2, dev_resident_.last_mod_lin + H, ws.d_last_shift, H, stream);
+
+    const __nv_bfloat16* d_x_img = ws.d_x + static_cast<size_t>(L_txt) * H;
+    fused_rmsnorm_adaln_bf16(d_x_img, dev_resident_.last_norm_scale, ws.d_last_scale, ws.d_last_shift, ws.d_h,
+                             L_img, H, true, eps, stream, /*add_one=*/true);
+    if (!cublas_lt_.gemm_bf16(L_img, config_.out_channels, H, ws.d_h, dev_resident_.last_linear.weight, ws.d_img_64,
+                              1.0f, 0.0f, nullptr, stream, err_out)) return false;
+    add_bias_bf16(ws.d_img_64, dev_resident_.last_linear.bias, ws.d_img_64, L_img, config_.out_channels, false, stream);
+    if (dbg_first) {
+        dump_bf16("last_h", ws.d_h, static_cast<size_t>(L_img) * H);
+        dump_bf16("v_img64", ws.d_img_64, static_cast<size_t>(L_img) * config_.out_channels);
+    }
+
+    // 5. Unpatchify (+ optional in-place Euler step)
+    if (apply_euler_inplace) {
+        unpatchify_euler_step_f32(d_latent_f32, ws.d_img_64, H_lat, W_lat, ws.d_dt, stream);
+    } else {
+        unpatchify_bf16_to_f32(ws.d_img_64, d_vel_f32_out, H_lat, W_lat, stream);
+    }
+    prof_end();
+    prof_finish_and_print();
+
+    return true;
+}
+
+bool Krea2DitEngine::forward_step(
+    const float* d_latent_f32,
+    const __nv_bfloat16* d_cached_ctx,
+    int L_txt,
+    int H_lat,
+    int W_lat,
+    float t,
+    float* d_vel_f32_out,
+    Fp4Mode fp4_mode,
+    cudaStream_t stream,
+    std::string* err_out,
+    bool use_fp8_attn) {
+    if (!is_loaded()) {
+        if (err_out) *err_out = "Krea2DitEngine weights not loaded";
+        return false;
+    }
+    const int H_p = H_lat / config_.patch_size;
+    const int W_p = W_lat / config_.patch_size;
+    const int L_img = H_p * W_p;
+    const int L_total = L_txt + L_img;
+    const int L_pad = ((L_total + 127) / 128) * 128;
+
+    const size_t arena_need = estimate_activation_arena_bytes(H_lat, W_lat, L_txt);
+    if (!ensure_arena(arena_need, err_out)) return false;
+
+    VramArena::Scope scope(arena_);
+    StepWorkspace ws = alloc_step_workspace(L_img, L_pad, fp4_mode == Fp4Mode::MixedRespectMetadata);
+
+    std::vector<int32_t> h_pos;
+    build_rope_pos_ids_host(L_txt, H_p, W_p, L_pad, h_pos);
+    cudaMemcpyAsync(ws.d_pos_ids, h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    precompute_rope3d_tables_f32(
+        ws.d_pos_ids, ws.d_rope_cos, ws.d_rope_sin, L_pad, config_.head_dim,
+        config_.axes_dims_rope[0], config_.axes_dims_rope[1], config_.axes_dims_rope[2],
+        config_.rope_theta, stream);
+    cudaMemcpyAsync(ws.d_t, &t, sizeof(float), cudaMemcpyHostToDevice, stream);
+
+    return emit_step_kernels(
+        const_cast<float*>(d_latent_f32), d_cached_ctx, d_vel_f32_out,
+        L_txt, H_lat, W_lat, L_img, L_total, L_pad,
+        fp4_mode, /*apply_euler_inplace=*/false, ws, stream, err_out, use_fp8_attn);
+}
+
+bool Krea2DitEngine::sample(
+    float* d_latent_f32,
+    const __nv_bfloat16* d_cached_ctx,
+    int L_txt,
+    int H_lat,
+    int W_lat,
+    const SampleConfig& cfg,
+    const __nv_bfloat16* d_cached_uncond_ctx,
+    int L_uncond,
+    SampleTimings* timings_out,
+    cudaStream_t stream,
+    std::string* err_out) {
+    if (!is_loaded()) {
+        if (err_out) *err_out = "Krea2DitEngine weights not loaded";
+        return false;
+    }
+    if (cfg.num_steps <= 0) {
+        if (err_out) *err_out = "num_steps must be > 0";
+        return false;
+    }
+
+    const bool use_cfg = (cfg.guidance_scale > 0.0f);
+    if (use_cfg && (d_cached_uncond_ctx == nullptr || L_uncond <= 0)) {
+        if (err_out) *err_out = "CFG enabled (guidance_scale > 0) requires non-null d_cached_uncond_ctx and L_uncond > 0";
+        return false;
+    }
+
+    const int H_p = H_lat / config_.patch_size;
+    const int W_p = W_lat / config_.patch_size;
+    const int L_img = H_p * W_p;
+
+    const int L_total_cond = L_txt + L_img;
+    const int L_pad_cond = ((L_total_cond + 127) / 128) * 128;
+
+    const int L_total_uncond = use_cfg ? (L_uncond + L_img) : L_total_cond;
+    const int L_pad_uncond = ((L_total_uncond + 127) / 128) * 128;
+
+    const int max_txt = use_cfg ? std::max(L_txt, L_uncond) : L_txt;
+    const int L_pad_max = std::max(L_pad_cond, L_pad_uncond);
+
+    const size_t arena_need = estimate_activation_arena_bytes(H_lat, W_lat, max_txt);
+    if (!ensure_arena(arena_need, err_out)) return false;
+
+    bool own_stream = false;
+    if (stream == nullptr) {
+        cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+        own_stream = true;
+    }
+
+    VramArena::Scope scope(arena_);
+    StepWorkspace ws_cond = alloc_step_workspace(L_img, L_pad_max, cfg.fp4_mode == Fp4Mode::MixedRespectMetadata);
+    StepWorkspace ws_uncond = ws_cond;
+
+    std::vector<int32_t> h_pos_cond;
+    build_rope_pos_ids_host(L_txt, H_p, W_p, L_pad_cond, h_pos_cond);
+    cudaMemcpyAsync(ws_cond.d_pos_ids, h_pos_cond.data(), h_pos_cond.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    precompute_rope3d_tables_f32(
+        ws_cond.d_pos_ids, ws_cond.d_rope_cos, ws_cond.d_rope_sin, L_pad_cond, config_.head_dim,
+        config_.axes_dims_rope[0], config_.axes_dims_rope[1], config_.axes_dims_rope[2],
+        config_.rope_theta, stream);
+
+    const size_t latent_numel = static_cast<size_t>(config_.vae_latent_channels) *
+                                static_cast<size_t>(H_lat) * static_cast<size_t>(W_lat);
+    float* d_vel_cond = nullptr;
+    float* d_vel_uncond = nullptr;
+    if (use_cfg) {
+        d_vel_cond   = arena_.allocate_typed<float>(latent_numel);
+        d_vel_uncond = arena_.allocate_typed<float>(latent_numel);
+        if (L_uncond != L_txt) {
+            const size_t half_hd = static_cast<size_t>(config_.head_dim / 2);
+            ws_uncond.d_pos_ids  = arena_.allocate_typed<int32_t>(static_cast<size_t>(L_pad_uncond) * 3ULL);
+            ws_uncond.d_rope_cos = arena_.allocate_typed<float>(static_cast<size_t>(L_pad_uncond) * half_hd);
+            ws_uncond.d_rope_sin = arena_.allocate_typed<float>(static_cast<size_t>(L_pad_uncond) * half_hd);
+
+            std::vector<int32_t> h_pos_uncond;
+            build_rope_pos_ids_host(L_uncond, H_p, W_p, L_pad_uncond, h_pos_uncond);
+            cudaMemcpyAsync(ws_uncond.d_pos_ids, h_pos_uncond.data(),
+                            h_pos_uncond.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+            precompute_rope3d_tables_f32(
+                ws_uncond.d_pos_ids, ws_uncond.d_rope_cos, ws_uncond.d_rope_sin, L_pad_uncond, config_.head_dim,
+                config_.axes_dims_rope[0], config_.axes_dims_rope[1], config_.axes_dims_rope[2],
+                config_.rope_theta, stream);
+        }
+    }
+
+    // Resolve effective FlowMatch shift mu
+    float eff_mu = config_.turbo_mu;
+    if (cfg.mu >= 0.0f) {
+        eff_mu = cfg.mu;
+    } else if (cfg.num_steps <= 12) {
+        eff_mu = config_.turbo_mu;
+    } else {
+        eff_mu = compute_dynamic_mu(L_img);
+    }
+
+    FlowMatchEulerScheduler sched(eff_mu);
+    const std::vector<float> sigmas = sched.build_sigmas(cfg.num_steps);
+    std::vector<float> dts(static_cast<size_t>(cfg.num_steps));
+    for (int s = 0; s < cfg.num_steps; ++s) {
+        dts[s] = sigmas[s + 1] - sigmas[s];
+    }
+
+    // Automatically disable CUDA Graph capture when streaming blocks across multi-stream events
+    const bool effective_use_graph = cfg.use_cuda_graph && is_all_resident();
+
+    std::vector<std::pair<cudaEvent_t, cudaEvent_t>> dma_events;
+    const bool record_dma = (timings_out != nullptr) && (num_streamed_blocks() > 0);
+    if (record_dma) {
+        const size_t passes = static_cast<size_t>(cfg.num_steps) * (use_cfg ? 2ULL : 1ULL);
+        dma_events.reserve(passes * static_cast<size_t>(num_streamed_blocks()));
+    }
+    auto* dma_events_ptr = record_dma ? &dma_events : nullptr;
+
+    auto emit_full_step = [&]() -> bool {
+        if (!use_cfg) {
+            return emit_step_kernels(
+                d_latent_f32, d_cached_ctx, nullptr,
+                L_txt, H_lat, W_lat, L_img, L_total_cond, L_pad_cond,
+                cfg.fp4_mode, /*apply_euler_inplace=*/true,
+                ws_cond, stream, err_out, cfg.use_fp8_attn, dma_events_ptr);
+        }
+        if (!emit_step_kernels(
+                d_latent_f32, d_cached_ctx, d_vel_cond,
+                L_txt, H_lat, W_lat, L_img, L_total_cond, L_pad_cond,
+                cfg.fp4_mode, /*apply_euler_inplace=*/false,
+                ws_cond, stream, err_out, cfg.use_fp8_attn, dma_events_ptr)) {
+            return false;
+        }
+        if (!emit_step_kernels(
+                d_latent_f32, d_cached_uncond_ctx, d_vel_uncond,
+                L_uncond, H_lat, W_lat, L_img, L_total_uncond, L_pad_uncond,
+                cfg.fp4_mode, /*apply_euler_inplace=*/false,
+                ws_uncond, stream, err_out, cfg.use_fp8_attn, dma_events_ptr)) {
+            return false;
+        }
+        cfg_euler_step_f32(d_latent_f32, d_vel_cond, d_vel_uncond,
+                           latent_numel, cfg.guidance_scale, ws_cond.d_dt, stream);
+        return true;
+    };
+
+    cudaEvent_t ev_all0 = nullptr, ev_s0_end = nullptr, ev_graph0 = nullptr, ev_all1 = nullptr;
+    cudaEventCreate(&ev_all0);
+    cudaEventCreate(&ev_s0_end);
+    cudaEventCreate(&ev_graph0);
+    cudaEventCreate(&ev_all1);
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    bool graph_ready = false;
+    bool ok = true;
+
+    cudaEventRecord(ev_all0, stream);
+
+    for (int s = 0; s < cfg.num_steps; ++s) {
+        cudaMemcpyAsync(ws_cond.d_t,  &sigmas[s], sizeof(float), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(ws_cond.d_dt, &dts[s],    sizeof(float), cudaMemcpyHostToDevice, stream);
+
+        if (s == 0 || !effective_use_graph) {
+            if (!emit_full_step()) {
+                ok = false;
+                break;
+            }
+            if (s == 0) cudaEventRecord(ev_s0_end, stream);
+        } else {
+            if (!graph_ready) {
+                cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+                if (ce != cudaSuccess) {
+                    if (err_out) *err_out = std::string("cudaStreamBeginCapture failed: ") + cudaGetErrorString(ce);
+                    ok = false;
+                    break;
+                }
+                const bool ok_cap = emit_full_step();
+                cudaError_t ce_end = cudaStreamEndCapture(stream, &graph);
+                if (!ok_cap || ce_end != cudaSuccess || !graph) {
+                    if (err_out && err_out->empty()) {
+                        *err_out = std::string("cudaStreamEndCapture failed: ") + cudaGetErrorString(ce_end);
+                    }
+                    ok = false;
+                    break;
+                }
+                cudaError_t ce_inst = cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0);
+                if (ce_inst != cudaSuccess) {
+                    if (err_out) *err_out = std::string("cudaGraphInstantiate failed: ") + cudaGetErrorString(ce_inst);
+                    ok = false;
+                    break;
+                }
+                graph_ready = true;
+                cudaEventRecord(ev_graph0, stream);
+            }
+            cudaError_t ce_launch = cudaGraphLaunch(graph_exec, stream);
+            if (ce_launch != cudaSuccess) {
+                if (err_out) *err_out = std::string("cudaGraphLaunch failed: ") + cudaGetErrorString(ce_launch);
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    if (ok) {
+        cudaEventRecord(ev_all1, stream);
+        cudaEventSynchronize(ev_all1);
+        if (num_streamed_blocks() > 0) {
+            streamer_.sync_copy_stream();
+        }
+
+        if (timings_out) {
+            float total_ms = 0.0f, s0_ms = 0.0f, gr_ms = 0.0f;
+            cudaEventElapsedTime(&total_ms, ev_all0, ev_all1);
+            cudaEventElapsedTime(&s0_ms, ev_all0, ev_s0_end);
+            timings_out->num_steps = cfg.num_steps;
+            timings_out->step0_ms = s0_ms;
+            timings_out->total_steps_ms = total_ms;
+            timings_out->avg_step_ms = total_ms / std::max(1, cfg.num_steps);
+            if (graph_ready && cfg.num_steps > 1) {
+                cudaEventElapsedTime(&gr_ms, ev_graph0, ev_all1);
+                timings_out->graph_step_ms = gr_ms / static_cast<double>(cfg.num_steps - 1);
+            } else if (cfg.num_steps > 1) {
+                timings_out->graph_step_ms = std::max(0.0, static_cast<double>(total_ms - s0_ms)) /
+                                             static_cast<double>(cfg.num_steps - 1);
+            } else {
+                timings_out->graph_step_ms = timings_out->avg_step_ms;
+            }
+            timings_out->weight_vram_bytes = loaded_vram_bytes();
+            timings_out->peak_arena_bytes = arena_.peak_used();
+            timings_out->num_resident_blocks = num_resident_blocks_;
+            timings_out->num_streamed_blocks = num_streamed_blocks();
+            timings_out->pinned_host_bytes = pinned_host_bytes();
+
+            const size_t passes = static_cast<size_t>(cfg.num_steps) * (use_cfg ? 2ULL : 1ULL);
+            timings_out->streamed_h2d_bytes =
+                passes * static_cast<size_t>(num_streamed_blocks()) * block_blob_layout_.total_bytes;
+
+            double dma_ms_sum = 0.0;
+            for (const auto& ev_pair : dma_events) {
+                float dms = 0.0f;
+                if (cudaEventElapsedTime(&dms, ev_pair.first, ev_pair.second) == cudaSuccess) {
+                    dma_ms_sum += static_cast<double>(dms);
+                }
+            }
+            timings_out->streamed_h2d_ms = dma_ms_sum;
+            timings_out->effective_mu = eff_mu;
+            timings_out->guidance_scale = use_cfg ? cfg.guidance_scale : 0.0f;
+        }
+    } else if (num_streamed_blocks() > 0) {
+        streamer_.sync_copy_stream();
+    }
+
+    for (auto& ev_pair : dma_events) {
+        if (ev_pair.first)  cudaEventDestroy(ev_pair.first);
+        if (ev_pair.second) cudaEventDestroy(ev_pair.second);
+    }
+    if (graph_exec) cudaGraphExecDestroy(graph_exec);
+    if (graph) cudaGraphDestroy(graph);
+    cudaEventDestroy(ev_all0);
+    cudaEventDestroy(ev_s0_end);
+    cudaEventDestroy(ev_graph0);
+    cudaEventDestroy(ev_all1);
+    if (own_stream) cudaStreamDestroy(stream);
+    return ok;
+}
+
+bool Krea2DitEngine::sample_turbo(
+    float* d_latent_f32,
+    const __nv_bfloat16* d_cached_ctx,
+    int L_txt,
+    int H_lat,
+    int W_lat,
+    int num_steps,
+    Fp4Mode fp4_mode,
+    bool use_cuda_graph,
+    SampleTimings* timings_out,
+    cudaStream_t stream,
+    std::string* err_out,
+    bool use_fp8_attn,
+    const __nv_bfloat16* d_cached_uncond_ctx,
+    int L_uncond,
+    float guidance_scale,
+    float mu) {
+    SampleConfig cfg;
+    cfg.num_steps = num_steps;
+    cfg.fp4_mode = fp4_mode;
+    cfg.use_cuda_graph = use_cuda_graph;
+    cfg.use_fp8_attn = use_fp8_attn;
+    cfg.guidance_scale = guidance_scale;
+    cfg.mu = mu;
+    return sample(d_latent_f32, d_cached_ctx, L_txt, H_lat, W_lat, cfg,
+                  d_cached_uncond_ctx, L_uncond, timings_out, stream, err_out);
+}
+
+ResidencyPlan Krea2DitEngine::compute_residency_plan(
+    const WddmVramBudget& budget,
+    QuantFormat fmt,
+    int image_height,
+    int image_width,
+    int txt_tokens) const noexcept {
+    const int latent_h = image_height / 8;
+    const int latent_w = image_width / 8;
+    const size_t total_model = estimate_total_model_bytes(fmt);
+    const size_t single_block = estimate_single_block_bytes(fmt);
+    const auto txt_blk = make_block_desc("txt", 0, config_.text_hidden_dim, config_.text_hidden_dim,
+                                         config_.txtfusion_ffn_hidden, false, fmt);
+    const size_t txt_blocks = txt_blk.estimated_bytes() *
+                              static_cast<size_t>(config_.txtfusion_layerwise_blocks + config_.txtfusion_refiner_blocks);
+    const size_t fixed_resident = resident_.total_bytes() + txt_blocks;
+    const size_t arena_bytes = estimate_activation_arena_bytes(latent_h, latent_w, txt_tokens);
+    const size_t cublas_ws = CublasLtEngine::kDefaultWorkspaceBytes;
+    return budget.plan_residency(total_model, single_block, fixed_resident, arena_bytes, cublas_ws, config_.num_layers);
+}
+
+std::string Krea2DitEngine::describe_plan(const ResidencyPlan& plan, QuantFormat fmt) const {
+    auto to_gib = [](size_t b) { return static_cast<double>(b) / (1024.0 * 1024.0 * 1024.0); };
+    auto to_mib = [](size_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "Krea-2 DiT Plan [" << quant_format_name(fmt) << "]:\n"
+        << "  Architecture : " << config_.num_layers << "L, H=" << config_.hidden_size
+        << ", GQA=" << config_.num_attention_heads << "Q/" << config_.num_kv_heads << "KV (d=" << config_.head_dim
+        << "), SwiGLU=" << config_.ffn_hidden_size
+        << " + txtfusion(2L+2R, d=" << config_.text_hidden_dim << ")\n"
+        << "  Block Weight : " << to_mib(estimate_single_block_bytes(fmt)) << " MiB/block, Total="
+        << to_gib(estimate_total_model_bytes(fmt)) << " GiB\n"
+        << "  Residency    : " << residency_mode_name(plan.mode)
+        << " [" << plan.num_resident_blocks << "/" << config_.num_layers << " VRAM + "
+        << plan.num_streamed_blocks << "/" << config_.num_layers << " Pinned]"
+        << " (projected VRAM=" << to_gib(plan.projected_vram_bytes) << " GiB / usable="
+        << to_gib(plan.usable_vram_bytes) << " GiB, pinned host="
+        << to_gib(plan.pinned_host_bytes) << " GiB)\n";
+    return oss.str();
+}
+
+} // namespace fk

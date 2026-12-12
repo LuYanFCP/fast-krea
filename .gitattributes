@@ -1,0 +1,15 @@
+# Keep text files normalized to LF in the repository and in the working tree,
+# regardless of each developer's core.autocrlf setting.
+* text=auto eol=lf
+
+# Binary assets: never line-ending converted, no diff/merge heuristics.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.safetensors binary
+*.bin binary
+*.pt binary
+*.pth binary
+*.gguf binary
+*.onnx binary

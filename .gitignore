@@ -1,0 +1,35 @@
+# Build outputs
+build/
+out/
+cmake-build-*/
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.obj
+*.o
+
+# Model weights & generated media (never commit multi-GB checkpoints)
+models/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+*.onnx
+*.png
+*.jpg
+*.jpeg
+*.webp
+
+# IDE & OS
+.vs/
+.vscode/
+.idea/
+*.sln
+*.vcxproj*
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
