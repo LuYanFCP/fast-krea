@@ -123,6 +123,58 @@ float read_scalar_scale(const SafetensorsFile& sf, const TensorInfo* ti) noexcep
     return 1.0f;
 }
 
+inline __nv_bfloat16 float_to_bf16_rne(float f) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(uint32_t));
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        if (u & 0x007FFFFFu) u |= 0x00400000u; // preserve NaN as quiet NaN
+    } else {
+        const uint32_t lsb = (u >> 16) & 1u;
+        u += 0x7FFFu + lsb;
+    }
+    const uint16_t b16 = static_cast<uint16_t>(u >> 16);
+    __nv_bfloat16 out{};
+    std::memcpy(&out, &b16, sizeof(uint16_t));
+    return out;
+}
+
+inline bool is_float_bf16_convertible(DType dt) noexcept {
+    return dt == DType::BF16 || dt == DType::F32 || dt == DType::F16;
+}
+
+inline size_t bf16_tensor_bytes(const TensorInfo& ti) noexcept {
+    return static_cast<size_t>(ti.numel()) * sizeof(__nv_bfloat16);
+}
+
+void convert_slice_to_bf16_host(
+    const uint8_t* src_base,
+    DType src_dtype,
+    size_t elem_offset,
+    size_t elem_count,
+    __nv_bfloat16* dst) noexcept {
+    if (src_dtype == DType::BF16) {
+        std::memcpy(dst, src_base + elem_offset * sizeof(__nv_bfloat16), elem_count * sizeof(__nv_bfloat16));
+    } else if (src_dtype == DType::F32) {
+        const uint8_t* p = src_base + elem_offset * sizeof(float);
+        for (size_t i = 0; i < elem_count; ++i) {
+            float v = 0.0f;
+            std::memcpy(&v, p + i * sizeof(float), sizeof(float));
+            dst[i] = float_to_bf16_rne(v);
+        }
+    } else if (src_dtype == DType::F16) {
+        const uint8_t* p = src_base + elem_offset * sizeof(__half);
+        for (size_t i = 0; i < elem_count; ++i) {
+            __half h{};
+            std::memcpy(&h, p + i * sizeof(__half), sizeof(__half));
+            dst[i] = float_to_bf16_rne(__half2float(h));
+        }
+    }
+}
+
+void copy_tensor_as_bf16_host(const SafetensorsFile& sf, const TensorInfo& ti, __nv_bfloat16* dst) noexcept {
+    convert_slice_to_bf16_host(sf.data_ptr(ti), ti.dtype, 0, static_cast<size_t>(ti.numel()), dst);
+}
+
 void build_rope_pos_ids_host(int L_txt, int H_p, int W_p, int L_pad, std::vector<int32_t>& h_pos) {
     h_pos.assign(static_cast<size_t>(L_pad) * 3ULL, 0);
     for (int py = 0; py < H_p; ++py) {
@@ -407,7 +459,9 @@ size_t Krea2DitEngine::bind_from_safetensors(const SafetensorsFile& sf, QuantFor
     auto bind_scalar_or_vec = [&](const std::string& name, size_t& accum_bytes) {
         if (name.empty()) return;
         if (const TensorInfo* ti = sf.find(name)) {
-            accum_bytes += static_cast<size_t>(ti->nbytes());
+            accum_bytes += is_float_bf16_convertible(ti->dtype)
+                               ? bf16_tensor_bytes(*ti)
+                               : static_cast<size_t>(ti->nbytes());
             ++matched;
         }
     };
@@ -416,8 +470,9 @@ size_t Krea2DitEngine::bind_from_safetensors(const SafetensorsFile& sf, QuantFor
         const std::string base = strip_weight_suffix(d.weight_name);
         if (const TensorInfo* ti = sf.find(d.weight_name)) {
             d.weight_bytes = static_cast<size_t>(ti->nbytes());
-            if (ti->dtype == DType::BF16) {
+            if (is_float_bf16_convertible(ti->dtype)) {
                 d.format = QuantFormat::BF16;
+                d.weight_bytes = bf16_tensor_bytes(*ti);
                 d.scale_name.clear();
                 d.scale_bytes = 0;
                 d.global_scale_name.clear();
@@ -561,7 +616,10 @@ bool Krea2DitEngine::load_weights(
     double* load_ms_out,
     std::string* err_out,
     const std::vector<LoraSpec>& loras,
-    LoraMode lora_mode) {
+    LoraMode lora_mode,
+    int reserve_latent_h,
+    int reserve_latent_w,
+    int reserve_txt_tokens) {
     unload();
     lora_mode_ = lora_mode;
     auto t0 = std::chrono::high_resolution_clock::now();
@@ -613,7 +671,11 @@ bool Krea2DitEngine::load_weights(
             if (err_out) *err_out = "Missing BF16 tensor: " + name;
             return false;
         }
-        accum += align_up(static_cast<size_t>(ti->nbytes()));
+        if (!is_float_bf16_convertible(ti->dtype)) {
+            if (err_out) *err_out = "Unsupported dtype for BF16 tensor: " + name;
+            return false;
+        }
+        accum += align_up(bf16_tensor_bytes(*ti));
         return true;
     };
     auto count_bf16_linear = [&](const LinearWeightDesc& d, size_t& accum) -> bool {
@@ -736,8 +798,12 @@ bool Krea2DitEngine::load_weights(
                 if (err_out) *err_out = "Missing block tensor: " + name;
                 return false;
             }
+            if (!is_float_bf16_convertible(ti->dtype)) {
+                if (err_out) *err_out = "Unsupported dtype for block tensor: " + name;
+                return false;
+            }
             out_off = off;
-            off += align_up(static_cast<size_t>(ti->nbytes()));
+            off += align_up(bf16_tensor_bytes(*ti));
             return true;
         };
         if (!add_norm_off(b0.prenorm_scale, block_blob_layout_.prenorm_scale_off) ||
@@ -770,7 +836,7 @@ bool Krea2DitEngine::load_weights(
         auto check_bf16_matches = [&](const std::string& name, const std::string& ref_name) -> bool {
             const TensorInfo* ti = sf.find(name);
             const TensorInfo* tr = sf.find(ref_name);
-            if (!ti || !tr || ti->nbytes() != tr->nbytes()) {
+            if (!ti || !tr || !is_float_bf16_convertible(ti->dtype) || ti->numel() != tr->numel()) {
                 if (err_out) *err_out = "Missing or mismatched block BF16 tensor: " + name;
                 return false;
             }
@@ -793,7 +859,10 @@ bool Krea2DitEngine::load_weights(
         R = std::min(max_resident_blocks, N_blocks);
     } else if (budget != nullptr) {
         const size_t avail = budget->remaining_budget_bytes();
-        const size_t runtime_reserve = estimate_activation_arena_bytes(128, 128, 256) +
+        const int res_h = std::max(reserve_latent_h, 128);
+        const int res_w = std::max(reserve_latent_w, 128);
+        const int res_txt = std::max(reserve_txt_tokens, 256);
+        const size_t runtime_reserve = estimate_activation_arena_bytes(res_h, res_w, res_txt) +
                                        CublasLtEngine::kDefaultWorkspaceBytes;
         const size_t all_res_need = fixed_pool_bytes + static_cast<size_t>(N_blocks) * single_blk_bytes + runtime_reserve;
         if (all_res_need <= avail) {
@@ -1108,11 +1177,38 @@ bool Krea2DitEngine::load_weights(
         return p;
     };
 
+    // Reusable 16 MiB host staging buffer for F32/F16 -> BF16 conversion during upload
+    constexpr size_t kBf16ConvChunkElems = 8ULL * 1024ULL * 1024ULL;
+    std::vector<__nv_bfloat16> bf16_conv_buf;
+
+    auto upload_tensor_as_bf16 = [&](const TensorInfo* ti, uint8_t* dst) {
+        if (ti->dtype == DType::BF16) {
+            cudaMemcpyAsync(dst, sf.data_ptr(*ti), static_cast<size_t>(ti->nbytes()),
+                            cudaMemcpyHostToDevice, load_stream);
+            return;
+        }
+        const size_t total_elems = static_cast<size_t>(ti->numel());
+        const size_t chunk_cap = std::min(total_elems, kBf16ConvChunkElems);
+        if (bf16_conv_buf.size() < chunk_cap) {
+            bf16_conv_buf.resize(chunk_cap);
+        }
+        const uint8_t* src_base = sf.data_ptr(*ti);
+        size_t done = 0;
+        while (done < total_elems) {
+            const size_t n = std::min(total_elems - done, chunk_cap);
+            convert_slice_to_bf16_host(src_base, ti->dtype, done, n, bf16_conv_buf.data());
+            cudaMemcpyAsync(dst + done * sizeof(__nv_bfloat16), bf16_conv_buf.data(),
+                            n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, load_stream);
+            cudaStreamSynchronize(load_stream);
+            done += n;
+        }
+    };
+
     auto upload_bf16 = [&](const std::string& name) -> __nv_bfloat16* {
         const TensorInfo* ti = sf.find(name);
-        const size_t nb = static_cast<size_t>(ti->nbytes());
+        const size_t nb = bf16_tensor_bytes(*ti);
         uint8_t* dst = alloc_from_pool(nb);
-        cudaMemcpyAsync(dst, sf.data_ptr(*ti), nb, cudaMemcpyHostToDevice, load_stream);
+        upload_tensor_as_bf16(ti, dst);
         return reinterpret_cast<__nv_bfloat16*>(dst);
     };
 
@@ -1307,8 +1403,7 @@ bool Krea2DitEngine::load_weights(
 
         auto up_norm = [&](const std::string& name, size_t off) {
             const TensorInfo* ti = sf.find(name);
-            cudaMemcpyAsync(blob + off, sf.data_ptr(*ti), static_cast<size_t>(ti->nbytes()),
-                            cudaMemcpyHostToDevice, load_stream);
+            upload_tensor_as_bf16(ti, blob + off);
         };
         up_norm(b.prenorm_scale,  block_blob_layout_.prenorm_scale_off);
         up_norm(b.postnorm_scale, block_blob_layout_.postnorm_scale_off);
@@ -1407,7 +1502,7 @@ bool Krea2DitEngine::load_weights(
 
         auto pack_norm_host = [&](const std::string& name, size_t off) {
             const TensorInfo* ti = sf.find(name);
-            std::memcpy(h_blob + off, sf.data_ptr(*ti), static_cast<size_t>(ti->nbytes()));
+            copy_tensor_as_bf16_host(sf, *ti, reinterpret_cast<__nv_bfloat16*>(h_blob + off));
         };
         pack_norm_host(b.prenorm_scale,  block_blob_layout_.prenorm_scale_off);
         pack_norm_host(b.postnorm_scale, block_blob_layout_.postnorm_scale_off);

@@ -254,7 +254,10 @@ public:
         double* load_ms_out = nullptr,
         std::string* err_out = nullptr,
         const std::vector<LoraSpec>& loras = {},
-        LoraMode lora_mode = LoraMode::Side);
+        LoraMode lora_mode = LoraMode::Side,
+        int reserve_latent_h = 128,
+        int reserve_latent_w = 128,
+        int reserve_txt_tokens = 256);
 
     // Runtime multiplier applied on top of every LoraMode::Side branch scale.
     void set_lora_scale(float s) noexcept { lora_runtime_scale_ = s; }

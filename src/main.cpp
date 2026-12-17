@@ -483,7 +483,8 @@ int main(int argc, char** argv) {
         auto t1 = Clock::now();
         budget.refresh();
         double dit_load_ms = 0.0;
-        if (!dit.load_weights(opt.dit_path, &budget, opt.max_resident_blocks, &dit_load_ms, &err, opt.loras, opt.lora_mode)) {
+        if (!dit.load_weights(opt.dit_path, &budget, opt.max_resident_blocks, &dit_load_ms, &err,
+                              opt.loras, opt.lora_mode, opt.height / 8, opt.width / 8, 256)) {
             std::fprintf(stderr, "Failed to load Krea-2 DiT: %s\n", err.c_str());
             return 1;
         }
@@ -624,7 +625,8 @@ int main(int argc, char** argv) {
         // Stage 2: Krea-2 DiT TextFusion (cached once) + FlowMatch Euler Sampling
         if (use_staged && !dit.is_loaded()) {
             double dit_load_ms = 0.0;
-            if (!dit.load_weights(opt.dit_path, &budget, opt.max_resident_blocks, &dit_load_ms, &err, opt.loras, opt.lora_mode)) {
+            if (!dit.load_weights(opt.dit_path, &budget, opt.max_resident_blocks, &dit_load_ms, &err,
+                                  opt.loras, opt.lora_mode, req.height / 8, req.width / 8, std::max(L_out, 256))) {
                 cudaFree(d_hiddens);
                 return fail("DiT load failed: " + err);
             }
