@@ -13,6 +13,15 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace fk {
 
@@ -281,8 +290,11 @@ Krea2DitEngine::~Krea2DitEngine() {
 }
 
 void Krea2DitEngine::unload() noexcept {
+    pinned_ring_.destroy();
     streamer_.destroy();
     pinned_stream_blocks_.free();
+    stream_sf_.close();
+    use_pinned_ring_ = false;
     arena_.destroy();
     cublas_lt_.destroy();
 
@@ -632,10 +644,10 @@ bool Krea2DitEngine::load_weights(
         }
     }
 
-    SafetensorsFile sf;
-    if (!sf.open(safetensors_path, err_out)) {
+    if (!stream_sf_.open(safetensors_path, err_out)) {
         return false;
     }
+    SafetensorsFile& sf = stream_sf_;
 
     const QuantFormat detected_fmt = detect_checkpoint_format(sf);
     const size_t bound = bind_from_safetensors(sf, detected_fmt);
@@ -858,12 +870,29 @@ bool Krea2DitEngine::load_weights(
     if (max_resident_blocks >= 0) {
         R = std::min(max_resident_blocks, N_blocks);
     } else if (budget != nullptr) {
-        const size_t avail = budget->remaining_budget_bytes();
+        size_t avail = budget->remaining_budget_bytes();
         const int res_h = std::max(reserve_latent_h, 128);
         const int res_w = std::max(reserve_latent_w, 128);
         const int res_txt = std::max(reserve_txt_tokens, 256);
         const size_t runtime_reserve = estimate_activation_arena_bytes(res_h, res_w, res_txt) +
                                        CublasLtEngine::kDefaultWorkspaceBytes;
+#ifdef _WIN32
+        // On Windows WDDM, cudaMalloc reserves matching system commit charge alongside VRAM.
+        // Cap auto residency by remaining commit limit so PinnedRingStreamer never OOMs.
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            const size_t ring_and_guard =
+                static_cast<size_t>(PinnedRingStreamer::kMaxSlots) * single_blk_bytes +
+                1024ULL * 1024ULL * 1024ULL; // 1 GiB OS commit safety guard
+            if (ms.ullAvailPageFile > ring_and_guard) {
+                const size_t commit_cap = static_cast<size_t>(ms.ullAvailPageFile) - ring_and_guard;
+                if (commit_cap < avail) avail = commit_cap;
+            } else {
+                avail = 0;
+            }
+        }
+#endif
         const size_t all_res_need = fixed_pool_bytes + static_cast<size_t>(N_blocks) * single_blk_bytes + runtime_reserve;
         if (all_res_need <= avail) {
             R = N_blocks;
@@ -902,14 +931,29 @@ bool Krea2DitEngine::load_weights(
     weight_pool_bytes_ = pool_size;
     budget_ = budget;
 
+    // Use 3-slot PinnedRingStreamer (mmap -> 3-slot pinned ring -> 2-slot GPU) whenever we stream
+    // more blocks than the ring holds AND streamed base weights stay read-only (no LoRA or Side mode).
+    use_pinned_ring_ = (S > PinnedRingStreamer::kNumSlots) &&
+                       (!has_loras || lora_mode_ == LoraMode::Side);
+
     if (S > 0) {
         if (!streamer_.init(single_blk_bytes, budget, err_out)) {
             unload();
             return false;
         }
-        if (!pinned_stream_blocks_.allocate(static_cast<size_t>(S) * single_blk_bytes, err_out)) {
-            unload();
-            return false;
+        if (use_pinned_ring_) {
+            auto pack_cb = [this](int blk_idx, uint8_t* dst) {
+                this->pack_block_from_mmap(blk_idx, dst);
+            };
+            if (!pinned_ring_.init(single_blk_bytes, std::move(pack_cb), err_out)) {
+                unload();
+                return false;
+            }
+        } else {
+            if (!pinned_stream_blocks_.allocate(static_cast<size_t>(S) * single_blk_bytes, err_out)) {
+                unload();
+                return false;
+            }
         }
     }
 
@@ -1016,22 +1060,33 @@ bool Krea2DitEngine::load_weights(
     // Canonical key -> base weight format, so LoraMode::Side can tell which layers would lose
     // precision to a re-quantized merge (NVFP4 / FP8) and therefore need a runtime branch.
     std::unordered_map<std::string, QuantFormat> key_formats;
+    std::unordered_map<std::string, bool> streamed_block_keys;
     {
-        auto note = [&](const LinearWeightDesc& d) { key_formats[strip_weight_suffix(d.weight_name)] = d.format; };
-        auto note_block = [&](const Krea2BlockDesc& b) {
-            note(b.attn_wq); note(b.attn_wk); note(b.attn_wv); note(b.attn_gate); note(b.attn_wo);
-            note(b.mlp_gate); note(b.mlp_up); note(b.mlp_down);
+        auto note = [&](const LinearWeightDesc& d, bool is_streamed_blk) {
+            const std::string canon = strip_weight_suffix(d.weight_name);
+            key_formats[canon] = d.format;
+            if (is_streamed_blk) streamed_block_keys[canon] = true;
         };
-        for (const auto& b : blocks_) note_block(b);
-        for (const auto& b : txtfusion_layerwise_) note_block(b);
-        for (const auto& b : txtfusion_refiner_) note_block(b);
-        note(resident_.first); note(resident_.last_linear);
-        note(resident_.tmlp_0); note(resident_.tmlp_2); note(resident_.tproj_1);
-        note(resident_.txtmlp_1); note(resident_.txtmlp_3);
+        auto note_block = [&](const Krea2BlockDesc& b, bool is_streamed_blk) {
+            note(b.attn_wq, is_streamed_blk); note(b.attn_wk, is_streamed_blk);
+            note(b.attn_wv, is_streamed_blk); note(b.attn_gate, is_streamed_blk);
+            note(b.attn_wo, is_streamed_blk); note(b.mlp_gate, is_streamed_blk);
+            note(b.mlp_up, is_streamed_blk);  note(b.mlp_down, is_streamed_blk);
+        };
+        for (int i = 0; i < N_blocks; ++i) note_block(blocks_[i], i >= R);
+        for (const auto& b : txtfusion_layerwise_) note_block(b, false);
+        for (const auto& b : txtfusion_refiner_) note_block(b, false);
+        note(resident_.first, false); note(resident_.last_linear, false);
+        note(resident_.tmlp_0, false); note(resident_.tmlp_2, false); note(resident_.tproj_1, false);
+        note(resident_.txtmlp_1, false); note(resident_.txtmlp_3, false);
     }
+    // Use runtime side branches for quantized layers (zero re-quant loss) AND for streamed BF16
+    // blocks when PinnedRingStreamer is active (keeps mmap base weights read-only & 0 ms merge!).
     auto is_quantized_key = [&](const std::string& canon) -> bool {
         auto it = key_formats.find(canon);
-        return it != key_formats.end() && it->second != QuantFormat::BF16;
+        if (it != key_formats.end() && it->second != QuantFormat::BF16) return true;
+        if (use_pinned_ring_ && streamed_block_keys.find(canon) != streamed_block_keys.end()) return true;
+        return false;
     };
     const bool side_mode = (lora_mode_ == LoraMode::Side) && has_loras;
 
@@ -1416,7 +1471,9 @@ bool Krea2DitEngine::load_weights(
             (i < static_cast<int>(block_lora_ptrs_.size())) ? &block_lora_ptrs_[i] : nullptr));
     }
 
-    // 7. Pack streamed DiT blocks [R .. N_blocks-1] into pinned host memory (overlapped with GPU H2D above!)
+    // 7. Pack streamed DiT blocks [R .. N_blocks-1] into static pinned host memory
+    // (skipped when PinnedRingStreamer is active — blocks are packed on-the-fly from mmap!)
+    if (!use_pinned_ring_) {
     for (int i = R; i < N_blocks; ++i) {
         const Krea2BlockDesc& b = blocks_[i];
         BlockScalarScales& sc = block_scales_[i];
@@ -1509,6 +1566,11 @@ bool Krea2DitEngine::load_weights(
         pack_norm_host(b.qnorm_scale,    block_blob_layout_.qnorm_scale_off);
         pack_norm_host(b.knorm_scale,    block_blob_layout_.knorm_scale_off);
         pack_norm_host(b.mod_lin,        block_blob_layout_.mod_lin_off);
+    }
+    } // end if (!use_pinned_ring_)
+
+    if (!use_pinned_ring_) {
+        stream_sf_.close();
     }
 
     cerr = cudaStreamSynchronize(load_stream);
@@ -1854,6 +1916,45 @@ Krea2DitEngine::StepWorkspace Krea2DitEngine::alloc_step_workspace(int L_img, in
     return ws;
 }
 
+void Krea2DitEngine::pack_block_from_mmap(int blk_idx, uint8_t* h_blob) const noexcept {
+    const Krea2BlockDesc& b = blocks_[static_cast<size_t>(blk_idx)];
+    const BlockScalarScales& sc = block_scales_[static_cast<size_t>(blk_idx)];
+    const auto pack_lo = [&](const LinearWeightDesc& d, const LinearBlobOffsets& lo, float w_sc) {
+        const TensorInfo* tw = stream_sf_.find(d.weight_name);
+        std::memcpy(h_blob + lo.weight_off, stream_sf_.data_ptr(*tw), lo.weight_bytes);
+        if (d.format == QuantFormat::NVFP4) {
+            const TensorInfo* ts = stream_sf_.find(d.scale_name);
+            const size_t s_lin_nb = static_cast<size_t>(ts->nbytes());
+            if (s_lin_nb == lo.scale_bytes) {
+                std::memcpy(h_blob + lo.scale_off, stream_sf_.data_ptr(*ts), lo.scale_bytes);
+            } else {
+                swizzle_nvfp4_scales_host(stream_sf_.data_ptr(*ts), h_blob + lo.scale_off,
+                                          d.out_features, d.in_features);
+            }
+        } else if (d.format == QuantFormat::FP8_E4M3) {
+            std::memcpy(h_blob + lo.scale_off, &w_sc, sizeof(float));
+        }
+    };
+    pack_lo(b.attn_wq,   block_blob_layout_.attn_wq,   sc.attn_wq);
+    pack_lo(b.attn_wk,   block_blob_layout_.attn_wk,   sc.attn_wk);
+    pack_lo(b.attn_wv,   block_blob_layout_.attn_wv,   sc.attn_wv);
+    pack_lo(b.attn_gate, block_blob_layout_.attn_gate, sc.attn_gate);
+    pack_lo(b.attn_wo,   block_blob_layout_.attn_wo,   sc.attn_wo);
+    pack_lo(b.mlp_gate,  block_blob_layout_.mlp_gate,  sc.mlp_gate);
+    pack_lo(b.mlp_up,    block_blob_layout_.mlp_up,    sc.mlp_up);
+    pack_lo(b.mlp_down,  block_blob_layout_.mlp_down,  sc.mlp_down);
+
+    const auto pack_norm = [&](const std::string& name, size_t off) {
+        const TensorInfo* ti = stream_sf_.find(name);
+        copy_tensor_as_bf16_host(stream_sf_, *ti, reinterpret_cast<__nv_bfloat16*>(h_blob + off));
+    };
+    pack_norm(b.prenorm_scale,  block_blob_layout_.prenorm_scale_off);
+    pack_norm(b.postnorm_scale, block_blob_layout_.postnorm_scale_off);
+    pack_norm(b.qnorm_scale,    block_blob_layout_.qnorm_scale_off);
+    pack_norm(b.knorm_scale,    block_blob_layout_.knorm_scale_off);
+    pack_norm(b.mod_lin,        block_blob_layout_.mod_lin_off);
+}
+
 bool Krea2DitEngine::emit_step_kernels(
     float* d_latent_f32,
     const __nv_bfloat16* d_cached_ctx,
@@ -1870,7 +1971,9 @@ bool Krea2DitEngine::emit_step_kernels(
     cudaStream_t stream,
     std::string* err_out,
     bool use_fp8_attn,
-    std::vector<std::pair<cudaEvent_t, cudaEvent_t>>* dma_events) {
+    std::vector<std::pair<cudaEvent_t, cudaEvent_t>>* dma_events,
+    bool has_next_pass,
+    StreamPassState* stream_state) {
     const int H = config_.hidden_size;          // 6144
     const int I = config_.ffn_hidden_size;      // 16384
     const int Hq = config_.num_attention_heads; // 48
@@ -1883,19 +1986,48 @@ bool Krea2DitEngine::emit_step_kernels(
     const int R = num_resident_blocks_;
     const int S = total_blocks - R;
 
-    auto kick_prefetch = [&](int slot, int blk_idx) -> bool {
-        const uint8_t* src = pinned_stream_blocks_.data() +
-                             static_cast<size_t>(blk_idx - R) * block_blob_layout_.total_bytes;
+    const bool already_preloaded = (stream_state && stream_state->preloaded_gpu_slot >= 0);
+    const int start_gpu_slot = already_preloaded ? stream_state->preloaded_gpu_slot : 0;
+    if (already_preloaded) {
+        stream_state->preloaded_gpu_slot = -1;
+    }
+    int pending_ring_slot = stream_state ? stream_state->pending_ring_slot : -1;
+    int pending_ring_blk  = stream_state ? stream_state->pending_ring_blk  : -1;
+
+    auto kick_prefetch = [&](int gpu_slot, int blk_idx, int next_fill_blk) -> bool {
+        const uint8_t* src = nullptr;
+        int used_ring_slot = -1;
+        if (use_pinned_ring_) {
+            if (pending_ring_slot < 0 || pending_ring_blk != blk_idx) {
+                pending_ring_slot = pinned_ring_.enqueue_fill(blk_idx);
+                pending_ring_blk = blk_idx;
+            }
+            used_ring_slot = pending_ring_slot;
+            src = pinned_ring_.wait_ready(used_ring_slot, blk_idx);
+            pending_ring_slot = -1;
+            pending_ring_blk = -1;
+        } else {
+            src = pinned_stream_blocks_.data() +
+                  static_cast<size_t>(blk_idx - R) * block_blob_layout_.total_bytes;
+        }
+
         cudaEvent_t ev0 = nullptr;
         cudaEvent_t ev1 = nullptr;
         if (dma_events) {
             cudaEventCreate(&ev0);
             cudaEventCreate(&ev1);
         }
-        if (!streamer_.prefetch_async(slot, src, block_blob_layout_.total_bytes, err_out, ev0, ev1)) {
+        if (!streamer_.prefetch_async(gpu_slot, src, block_blob_layout_.total_bytes, err_out, ev0, ev1)) {
             if (ev0) cudaEventDestroy(ev0);
             if (ev1) cudaEventDestroy(ev1);
             return false;
+        }
+        if (use_pinned_ring_) {
+            pinned_ring_.mark_dma_submitted(used_ring_slot, streamer_.copy_stream());
+            if (next_fill_blk >= 0) {
+                pending_ring_slot = pinned_ring_.enqueue_fill(next_fill_blk);
+                pending_ring_blk = next_fill_blk;
+            }
         }
         if (dma_events) {
             dma_events->emplace_back(ev0, ev1);
@@ -1903,9 +2035,20 @@ bool Krea2DitEngine::emit_step_kernels(
         return true;
     };
 
-    // Kick off async H2D prefetch of first streamed block R into slot 0 BEFORE prelude & resident blocks 0..R-1!
-    if (S > 0) {
-        if (!kick_prefetch(0, R)) return false;
+    // Kick off async prefetch of first streamed block R before prelude & resident blocks 0..R-1!
+    // In 3-slot PinnedRing mode with R > 0, enqueue CPU pack now and submit DMA at block R-1
+    // so Blk 0..R-2 compute hides CPU mmap->Pinned packing completely.
+    if (S > 0 && !already_preloaded) {
+        const int after_r = (R + 1 < total_blocks) ? (R + 1) : (has_next_pass ? R : -1);
+        if (use_pinned_ring_) {
+            pending_ring_slot = pinned_ring_.enqueue_fill(R);
+            pending_ring_blk = R;
+            if (R == 0) {
+                if (!kick_prefetch(0, R, after_r)) return false;
+            }
+        } else {
+            if (!kick_prefetch(0, R, -1)) return false;
+        }
     }
 
     // Optional exact GPU per-op profiler (enable with FK_PROFILE_STEP=1; skipped during CUDA Graph capture)
@@ -2069,14 +2212,31 @@ bool Krea2DitEngine::emit_step_kernels(
 
     // 3. N_blocks Single-Stream DiT Blocks (Resident [0..R-1] + Double-Buffered Streamed [R..N-1])
     for (int i = 0; i < total_blocks; ++i) {
+        if (S > 0 && use_pinned_ring_ && R > 0 && i == R - 1 && !already_preloaded) {
+            const int after_r = (R + 1 < total_blocks) ? (R + 1) : (has_next_pass ? R : -1);
+            if (!kick_prefetch(0, R, after_r)) return false;
+        }
+
         DeviceBlock streamed_blk_view{};
         const bool is_streamed = (i >= R);
-        const int slot = is_streamed ? ((i - R) & 1) : -1;
+        const int slot = is_streamed ? ((start_gpu_slot + (i - R)) & 1) : -1;
 
         if (is_streamed) {
-            // Overlap H2D DMA of block (i + 1) into alternate slot while compute_stream consumes block i
+            // Overlap H2D DMA of block (i + 1) (or Cross-Step Lookahead block R) into alternate slot
+            int next_blk = -1;
+            int after_next_blk = -1;
             if (i + 1 < total_blocks) {
-                if (!kick_prefetch(slot ^ 1, i + 1)) return false;
+                next_blk = i + 1;
+                after_next_blk = (i + 2 < total_blocks) ? (i + 2) : (has_next_pass ? R : -1);
+            } else if (has_next_pass) {
+                next_blk = R;
+                after_next_blk = (R + 1 < total_blocks) ? (R + 1) : -1;
+            }
+            if (next_blk >= 0) {
+                if (!kick_prefetch(slot ^ 1, next_blk, after_next_blk)) return false;
+                if (i + 1 == total_blocks && has_next_pass && stream_state) {
+                    stream_state->preloaded_gpu_slot = slot ^ 1;
+                }
             }
             uint8_t* slot_ptr = static_cast<uint8_t*>(streamer_.acquire_for_compute(slot, stream));
             streamed_blk_view = materialize_block_view(
@@ -2362,6 +2522,10 @@ bool Krea2DitEngine::emit_step_kernels(
     }
     prof_end();
     prof_finish_and_print();
+    if (stream_state) {
+        stream_state->pending_ring_slot = pending_ring_slot;
+        stream_state->pending_ring_blk  = pending_ring_blk;
+    }
 
     return true;
 }
@@ -2413,10 +2577,15 @@ bool Krea2DitEngine::forward_step(
         config_.rope_theta, stream);
     cudaMemcpyAsync(ws.d_t, &t, sizeof(float), cudaMemcpyHostToDevice, stream);
 
-    return emit_step_kernels(
+    const bool ok = emit_step_kernels(
         const_cast<float*>(d_latent_f32), d_cached_ctx, d_vel_f32_out,
         L_txt, H_lat, W_lat, L_img, L_total, L_pad,
         fp4_mode, /*apply_euler_inplace=*/false, ws, stream, err_out, use_fp8_attn);
+    if (use_pinned_ring_) {
+        streamer_.sync_copy_stream();
+        pinned_ring_.reset_sequence();
+    }
+    return ok;
 }
 
 bool Krea2DitEngine::sample(
@@ -2543,26 +2712,31 @@ bool Krea2DitEngine::sample(
     }
     auto* dma_events_ptr = record_dma ? &dma_events : nullptr;
 
-    auto emit_full_step = [&]() -> bool {
+    StreamPassState stream_state{};
+    auto emit_full_step = [&](int step_idx) -> bool {
+        const bool more_steps = (step_idx + 1 < cfg.num_steps);
         if (!use_cfg) {
             return emit_step_kernels(
                 d_latent_f32, d_cached_ctx, nullptr,
                 L_txt, H_lat, W_lat, L_img, L_total_cond, L_pad_cond,
                 cfg.fp4_mode, /*apply_euler_inplace=*/true,
-                ws_cond, stream, err_out, cfg.use_fp8_attn, dma_events_ptr);
+                ws_cond, stream, err_out, cfg.use_fp8_attn, dma_events_ptr,
+                more_steps, &stream_state);
         }
         if (!emit_step_kernels(
                 d_latent_f32, d_cached_ctx, d_vel_cond,
                 L_txt, H_lat, W_lat, L_img, L_total_cond, L_pad_cond,
                 cfg.fp4_mode, /*apply_euler_inplace=*/false,
-                ws_cond, stream, err_out, cfg.use_fp8_attn, dma_events_ptr)) {
+                ws_cond, stream, err_out, cfg.use_fp8_attn, dma_events_ptr,
+                /*has_next_pass=*/true, &stream_state)) {
             return false;
         }
         if (!emit_step_kernels(
                 d_latent_f32, d_cached_uncond_ctx, d_vel_uncond,
                 L_uncond, H_lat, W_lat, L_img, L_total_uncond, L_pad_uncond,
                 cfg.fp4_mode, /*apply_euler_inplace=*/false,
-                ws_uncond, stream, err_out, cfg.use_fp8_attn, dma_events_ptr)) {
+                ws_uncond, stream, err_out, cfg.use_fp8_attn, dma_events_ptr,
+                more_steps, &stream_state)) {
             return false;
         }
         cfg_euler_step_f32(d_latent_f32, d_vel_cond, d_vel_uncond,
@@ -2588,7 +2762,7 @@ bool Krea2DitEngine::sample(
         cudaMemcpyAsync(ws_cond.d_dt, &dts[s],    sizeof(float), cudaMemcpyHostToDevice, stream);
 
         if (s == 0 || !effective_use_graph) {
-            if (!emit_full_step()) {
+            if (!emit_full_step(s)) {
                 ok = false;
                 break;
             }
@@ -2601,7 +2775,7 @@ bool Krea2DitEngine::sample(
                     ok = false;
                     break;
                 }
-                const bool ok_cap = emit_full_step();
+                const bool ok_cap = emit_full_step(s);
                 cudaError_t ce_end = cudaStreamEndCapture(stream, &graph);
                 if (!ok_cap || ce_end != cudaSuccess || !graph) {
                     if (err_out && err_out->empty()) {
@@ -2633,6 +2807,7 @@ bool Krea2DitEngine::sample(
         cudaEventSynchronize(ev_all1);
         if (num_streamed_blocks() > 0) {
             streamer_.sync_copy_stream();
+            if (use_pinned_ring_) pinned_ring_.reset_sequence();
         }
 
         if (timings_out) {
@@ -2675,6 +2850,7 @@ bool Krea2DitEngine::sample(
         }
     } else if (num_streamed_blocks() > 0) {
         streamer_.sync_copy_stream();
+        if (use_pinned_ring_) pinned_ring_.reset_sequence();
     }
 
     for (auto& ev_pair : dma_events) {

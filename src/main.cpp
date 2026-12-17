@@ -356,6 +356,10 @@ std::string format_dit_residency(const fk::Krea2DitEngine& dit) {
     char buf[160];
     if (S == 0) {
         std::snprintf(buf, sizeof(buf), "All-Resident (%d/%d VRAM)", R, total);
+    } else if (dit.uses_pinned_ring()) {
+        std::snprintf(buf, sizeof(buf), "Hybrid-Ring (%d/%d VRAM + %d/%d mmap->%d-slot Pinned, %.2f GiB pinned)",
+                      R, total, S, total, dit.pinned_ring_slots(),
+                      static_cast<double>(dit.pinned_host_bytes()) / (1024.0 * 1024.0 * 1024.0));
     } else {
         std::snprintf(buf, sizeof(buf), "Hybrid-Stream (%d/%d VRAM + %d/%d Pinned, %.2f GiB host)",
                       R, total, S, total,

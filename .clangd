@@ -1,0 +1,88 @@
+# fast-krea clangd configuration (Windows MSVC + Ninja + CUDA 13.1 + Google C++ Style)
+CompileFlags:
+  CompilationDatabase: build
+  Remove:
+    # NVCC-only flags that clangd cannot parse
+    - -forward-unknown-to-host-compiler
+    - -allow-unsupported-compiler
+    - --expt-relaxed-constexpr
+    - --use_fast_math
+    - -lineinfo
+    - --generate-code*
+    - -gencode*
+    - -Xcompiler*
+    - --options-file*
+    - -ccbin*
+    - -arch=*
+    - -rdc=*
+    - --diag_suppress*
+    # MSVC flags that may confuse older clangd frontends
+    - -external:W0
+  Add:
+    - -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+    - -isystem
+    - C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.1/include
+    - -isystem
+    - C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.1/include/cccl
+    - -Wno-unknown-cuda-version
+
+Diagnostics:
+  UnusedIncludes: Strict
+  MissingIncludes: None
+  ClangTidy:
+    Add:
+      - google-*
+      - bugprone-*
+      - performance-*
+      - modernize-*
+    Remove:
+      # Disable overly noisy or CUDA/C-interop-incompatible checks
+      - google-runtime-int
+      - google-readability-todo
+      - google-readability-casting
+      - modernize-use-trailing-return-type
+      - modernize-avoid-c-arrays
+      - modernize-use-nodiscard
+      - bugprone-easily-swappable-parameters
+      - bugprone-narrowing-conversions
+      - bugprone-implicit-widening-of-multiplication-result
+    CheckOptions:
+      readability-identifier-naming.ClassCase: CamelCase
+      readability-identifier-naming.StructCase: CamelCase
+      readability-identifier-naming.EnumCase: CamelCase
+      readability-identifier-naming.FunctionCase: lower_case
+      readability-identifier-naming.VariableCase: lower_case
+      readability-identifier-naming.MemberSuffix: "_"
+      readability-identifier-naming.ConstantPrefix: "k"
+      readability-identifier-naming.ConstantCase: CamelCase
+
+InlayHints:
+  Enabled: true
+  ParameterNames: true
+  DeducedTypes: true
+  Designators: true
+
+---
+# CUDA source & header overrides (.cu / .cuh)
+If:
+  PathMatch: .*\.(cu|cuh)$
+CompileFlags:
+  Remove:
+    - -x
+    - cu
+    - /TP
+  Add:
+    - -xcuda
+    - --no-cuda-version-check
+    - --cuda-path=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.1
+    - --cuda-gpu-arch=sm_89
+    - -std=c++20
+    - -D__CUDACC__
+    - -Wno-unused-function
+Diagnostics:
+  # CUDA PTX / device kernels trigger false positives in some clang-tidy checks
+  ClangTidy:
+    Remove:
+      - bugprone-*
+      - modernize-*
+      - performance-*

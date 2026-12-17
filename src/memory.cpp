@@ -366,4 +366,167 @@ void AsyncWeightStreamer::sync_copy_stream() {
     }
 }
 
+// ---------- PinnedRingStreamer ----------
+
+PinnedRingStreamer::~PinnedRingStreamer() {
+    destroy();
+}
+
+bool PinnedRingStreamer::init(size_t slot_capacity_bytes, PackCallback pack_cb, std::string* err_out) {
+    destroy();
+    if (slot_capacity_bytes == 0 || !pack_cb) {
+        if (err_out) *err_out = "PinnedRingStreamer::init invalid arguments";
+        return false;
+    }
+
+    // Try kMaxSlots (2) pinned slots first; gracefully degrade to 1 slot under tight Windows commit charge.
+    int allocated = 0;
+    cudaError_t last_err = cudaSuccess;
+    for (int i = 0; i < kMaxSlots; ++i) {
+        void* p = nullptr;
+        cudaError_t err = cudaHostAlloc(&p, slot_capacity_bytes, cudaHostAllocDefault);
+        if (err != cudaSuccess) {
+            last_err = err;
+            break;
+        }
+        slots_[i] = static_cast<uint8_t*>(p);
+
+        err = cudaEventCreateWithFlags(&dma_done_events_[i], cudaEventDisableTiming);
+        if (err != cudaSuccess) {
+            if (err_out) *err_out = std::string("PinnedRingStreamer cudaEventCreateWithFlags failed: ") + cudaGetErrorString(err);
+            destroy();
+            return false;
+        }
+        slot_has_dma_[i] = false;
+        slot_ready_[i] = false;
+        slot_blk_[i] = -1;
+        ++allocated;
+    }
+
+    if (allocated == 0) {
+        if (err_out) {
+            *err_out = "PinnedRingStreamer cudaHostAlloc(" +
+                       std::to_string(slot_capacity_bytes / (1024ULL * 1024ULL)) +
+                       " MiB) failed: " + cudaGetErrorString(last_err);
+        }
+        destroy();
+        return false;
+    }
+
+    num_slots_ = allocated;
+    slot_capacity_ = slot_capacity_bytes;
+    next_alloc_slot_ = 0;
+    pack_cb_ = std::move(pack_cb);
+    stop_ = false;
+    worker_busy_ = false;
+    queue_.clear();
+    worker_ = std::thread(&PinnedRingStreamer::worker_loop, this);
+    return true;
+}
+
+void PinnedRingStreamer::destroy() noexcept {
+    if (worker_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            queue_.clear();
+        }
+        cv_work_.notify_all();
+        worker_.join();
+    }
+    for (int i = 0; i < kMaxSlots; ++i) {
+        if (dma_done_events_[i]) {
+            cudaEventSynchronize(dma_done_events_[i]);
+            cudaEventDestroy(dma_done_events_[i]);
+            dma_done_events_[i] = nullptr;
+        }
+        if (slots_[i]) {
+            cudaFreeHost(slots_[i]);
+            slots_[i] = nullptr;
+        }
+        slot_has_dma_[i] = false;
+        slot_ready_[i] = false;
+        slot_blk_[i] = -1;
+    }
+    num_slots_ = 0;
+    slot_capacity_ = 0;
+    next_alloc_slot_ = 0;
+    pack_cb_ = nullptr;
+}
+
+int PinnedRingStreamer::enqueue_fill(int blk_idx) {
+    const int ring_slot = next_alloc_slot_;
+    next_alloc_slot_ = (next_alloc_slot_ + 1) % num_slots_;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        slot_ready_[ring_slot] = false;
+        slot_blk_[ring_slot] = blk_idx;
+        queue_.push_back(FillJob{ring_slot, blk_idx});
+    }
+    cv_work_.notify_one();
+    return ring_slot;
+}
+
+const uint8_t* PinnedRingStreamer::wait_ready(int ring_slot, int expected_blk_idx) {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_ready_.wait(lk, [&]() {
+        return stop_ || (slot_ready_[ring_slot] && slot_blk_[ring_slot] == expected_blk_idx);
+    });
+    return slots_[ring_slot];
+}
+
+void PinnedRingStreamer::mark_dma_submitted(int ring_slot, cudaStream_t copy_stream) {
+    cudaEventRecord(dma_done_events_[ring_slot], copy_stream);
+    std::lock_guard<std::mutex> lk(mu_);
+    slot_has_dma_[ring_slot] = true;
+}
+
+void PinnedRingStreamer::reset_sequence() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_ready_.wait(lk, [&]() { return queue_.empty() && !worker_busy_; });
+    for (int i = 0; i < num_slots_; ++i) {
+        if (slot_has_dma_[i] && dma_done_events_[i]) {
+            lk.unlock();
+            cudaEventSynchronize(dma_done_events_[i]);
+            lk.lock();
+            slot_has_dma_[i] = false;
+        }
+        slot_ready_[i] = false;
+        slot_blk_[i] = -1;
+    }
+    next_alloc_slot_ = 0;
+}
+
+void PinnedRingStreamer::worker_loop() {
+    while (true) {
+        FillJob job{};
+        bool wait_dma = false;
+        cudaEvent_t ev = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_work_.wait(lk, [&]() { return stop_ || !queue_.empty(); });
+            if (stop_) return;
+            job = queue_.front();
+            queue_.pop_front();
+            worker_busy_ = true;
+            wait_dma = slot_has_dma_[job.ring_slot];
+            ev = dma_done_events_[job.ring_slot];
+        }
+
+        if (wait_dma && ev) {
+            cudaEventSynchronize(ev);
+        }
+
+        pack_cb_(job.blk_idx, slots_[job.ring_slot]);
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            slot_has_dma_[job.ring_slot] = false;
+            slot_ready_[job.ring_slot] = true;
+            worker_busy_ = false;
+        }
+        cv_ready_.notify_all();
+    }
+}
+
 } // namespace fk

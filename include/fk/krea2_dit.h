@@ -226,7 +226,11 @@ public:
         return is_loaded() && num_resident_blocks_ == static_cast<int>(blocks_.size());
     }
     size_t block_blob_bytes() const noexcept { return block_blob_layout_.total_bytes; }
-    size_t pinned_host_bytes() const noexcept { return pinned_stream_blocks_.size(); }
+    size_t pinned_host_bytes() const noexcept {
+        return use_pinned_ring_ ? pinned_ring_.total_pinned_bytes() : pinned_stream_blocks_.size();
+    }
+    bool uses_pinned_ring() const noexcept { return use_pinned_ring_; }
+    int pinned_ring_slots() const noexcept { return pinned_ring_.num_slots(); }
     size_t loaded_vram_bytes() const noexcept {
         const size_t stream_slots =
             (num_streamed_blocks() > 0) ? (streamer_.slot_capacity() * AsyncWeightStreamer::kNumSlots) : 0ULL;
@@ -549,6 +553,13 @@ private:
         __nv_bfloat16* d_dequant_w,
         cudaStream_t stream,
         std::string* err_out);
+    struct StreamPassState {
+        int preloaded_gpu_slot = -1;
+        int pending_ring_slot = -1;
+        int pending_ring_blk = -1;
+    };
+
+    void pack_block_from_mmap(int blk_idx, uint8_t* h_blob) const noexcept;
     StepWorkspace alloc_step_workspace(int L_img, int L_pad, bool need_dequant);
     bool emit_step_kernels(
         float* d_latent_f32,
@@ -566,7 +577,9 @@ private:
         cudaStream_t stream,
         std::string* err_out,
         bool use_fp8_attn = false,
-        std::vector<std::pair<cudaEvent_t, cudaEvent_t>>* dma_events = nullptr);
+        std::vector<std::pair<cudaEvent_t, cudaEvent_t>>* dma_events = nullptr,
+        bool has_next_pass = false,
+        StreamPassState* stream_state = nullptr);
 
     Krea2Config config_;
     Krea2ResidentDesc resident_;
@@ -583,7 +596,10 @@ private:
     double last_lora_merge_ms_ = 0.0;
     BlockBlobLayout block_blob_layout_{};
     std::vector<BlockScalarScales> block_scales_;
+    SafetensorsFile stream_sf_;
     PinnedHostBuffer pinned_stream_blocks_;
+    PinnedRingStreamer pinned_ring_;
+    bool use_pinned_ring_ = false;
     AsyncWeightStreamer streamer_;
     DeviceResident dev_resident_;
     std::vector<DeviceBlock> dev_blocks_;

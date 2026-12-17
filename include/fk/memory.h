@@ -3,9 +3,14 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 
 namespace fk {
 
@@ -186,6 +191,70 @@ private:
     cudaStream_t copy_stream_ = nullptr;
     size_t slot_capacity_ = 0;
     WddmVramBudget* budget_ = nullptr;
+};
+
+// 3-Slot Page-Locked Host Ring Buffer with background CPU producer thread.
+// Replaces full-model PinnedHostBuffer (~14-23 GiB) with a fixed 3-slot ring (~2.43 GiB for BF16),
+// overlapping Stage 1 (mmap -> Pinned Ring memcpy) with Stage 2 (PCIe DMA) and Stage 3 (GPU Compute).
+class PinnedRingStreamer {
+public:
+    static constexpr int kMaxSlots = 2;
+    static constexpr int kNumSlots = 2;
+    using PackCallback = std::function<void(int blk_idx, uint8_t* dst)>;
+
+    PinnedRingStreamer() = default;
+    ~PinnedRingStreamer();
+
+    PinnedRingStreamer(const PinnedRingStreamer&) = delete;
+    PinnedRingStreamer& operator=(const PinnedRingStreamer&) = delete;
+
+    bool init(size_t slot_capacity_bytes, PackCallback pack_cb, std::string* err_out = nullptr);
+    void destroy() noexcept;
+
+    bool is_initialized() const noexcept { return slot_capacity_ > 0 && num_slots_ > 0 && slots_[0] != nullptr; }
+    int num_slots() const noexcept { return num_slots_; }
+    size_t slot_capacity() const noexcept { return slot_capacity_; }
+    size_t total_pinned_bytes() const noexcept { return is_initialized() ? slot_capacity_ * static_cast<size_t>(num_slots_) : 0; }
+
+    // Queue `blk_idx` to be packed by the background thread into the next ring slot.
+    // Returns the assigned ring slot index (0..num_slots_-1).
+    int enqueue_fill(int blk_idx);
+
+    // Block until `ring_slot` has finished packing `expected_blk_idx`, then return its pinned host pointer.
+    const uint8_t* wait_ready(int ring_slot, int expected_blk_idx);
+
+    // Record on `copy_stream` when PCIe H2D DMA from `ring_slot` finishes so the producer may reuse it.
+    void mark_dma_submitted(int ring_slot, cudaStream_t copy_stream);
+
+    // Drain any pending fill jobs and wait for in-flight DMAs before starting a fresh sequence.
+    void reset_sequence();
+
+private:
+    void worker_loop();
+
+    struct FillJob {
+        int ring_slot = 0;
+        int blk_idx = -1;
+    };
+
+    std::array<uint8_t*, kMaxSlots> slots_{nullptr, nullptr};
+    std::array<cudaEvent_t, kMaxSlots> dma_done_events_{nullptr, nullptr};
+    std::array<bool, kMaxSlots> slot_has_dma_{false, false};
+    std::array<bool, kMaxSlots> slot_ready_{false, false};
+    std::array<int, kMaxSlots> slot_blk_{-1, -1};
+
+    int num_slots_ = 0;
+    size_t slot_capacity_ = 0;
+    int next_alloc_slot_ = 0;
+    PackCallback pack_cb_;
+
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_ready_;
+    std::deque<FillJob> queue_;
+    bool stop_ = false;
+    bool worker_busy_ = false;
+    std::thread worker_;
 };
 
 } // namespace fk
