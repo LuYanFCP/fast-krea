@@ -24,6 +24,17 @@ public:
     static constexpr const char* kKrea2PromptSuffix =
         "<|im_end|>\n<|im_start|>assistant\n";
 
+    // Exact Qwen-Image-2.1 T2I prompt template (verified against diffusers QwenImage21Pipeline).
+    static constexpr const char* kQwen21SystemBlock =
+        "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
+
+    static constexpr const char* kQwen21PromptPrefix =
+        "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n"
+        "<|im_start|>user\n";
+
+    static constexpr const char* kQwen21PromptSuffix =
+        "<|im_end|>\n<|im_start|>assistant\n";
+
     static constexpr int kPrefixDropTokens = 34;
     static constexpr int kSuffixTokens = 5;
     static constexpr int kDefaultMaxOutputTokens = 512;
@@ -53,6 +64,13 @@ public:
         std::string_view user_prompt,
         int max_output_tokens = kDefaultMaxOutputTokens) const;
 
+    // Encode a user prompt wrapped with Qwen-Image-2.1's exact T2I template.
+    // Sets *drop_prefix_out (if non-null) to the exact tokenized length of kQwen21SystemBlock.
+    std::vector<int32_t> encode_qwen21_t2i_prompt(
+        std::string_view user_prompt,
+        int* drop_prefix_out = nullptr,
+        int max_output_tokens = 1024) const;
+
     // Decode token IDs back to UTF-8 text.
     std::string decode(const std::vector<int32_t>& token_ids, bool skip_special_tokens = false) const;
 
@@ -74,6 +92,7 @@ private:
     bool parse_vocab_json(const std::string& path, std::string* err_out);
     bool parse_merges_txt(const std::string& path, std::string* err_out);
     bool parse_added_tokens(const std::string& tokenizer_dir, std::string* err_out);
+    bool parse_tokenizer_json(const std::string& path, std::string* err_out);
     void init_byte_tables();
 
     void encode_ordinary_segment(std::string_view segment, std::vector<int32_t>& out) const;

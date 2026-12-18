@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -600,11 +601,212 @@ bool Qwen3Tokenizer::parse_added_tokens(const std::string& tokenizer_dir, std::s
     return true;
 }
 
+bool Qwen3Tokenizer::parse_tokenizer_json(const std::string& path, std::string* err_out) {
+    std::string json;
+    if (!read_file_to_string(path, json, err_out)) return false;
+
+    token_to_id_.clear();
+    token_to_id_.reserve(160000);
+    merge_table_.clear();
+    merge_table_.reserve(160000);
+    added_tokens_.clear();
+    is_special_id_.clear();
+
+    std::string_view sv(json);
+    size_t pos = 0;
+    skip_ws(sv, pos);
+    if (pos >= sv.size() || sv[pos] != '{') {
+        if (err_out) *err_out = "tokenizer.json does not start with '{'";
+        return false;
+    }
+    ++pos;
+
+    int32_t max_id = -1;
+    std::vector<std::pair<std::string, std::string>> raw_merges;
+    raw_merges.reserve(160000);
+
+    std::string top_key;
+    while (pos < sv.size()) {
+        skip_ws(sv, pos);
+        if (pos < sv.size() && sv[pos] == '}') { ++pos; break; }
+        if (!parse_json_string(sv, pos, top_key)) {
+            if (err_out) *err_out = "Failed parsing top-level key in tokenizer.json";
+            return false;
+        }
+        skip_ws(sv, pos);
+        if (pos >= sv.size() || sv[pos] != ':') return false;
+        ++pos;
+        skip_ws(sv, pos);
+
+        if (top_key == "added_tokens" && pos < sv.size() && sv[pos] == '[') {
+            ++pos;
+            while (pos < sv.size()) {
+                skip_ws(sv, pos);
+                if (pos < sv.size() && sv[pos] == ']') { ++pos; break; }
+                if (sv[pos] != '{') return false;
+                ++pos;
+                AddedToken at;
+                std::string field;
+                while (pos < sv.size()) {
+                    skip_ws(sv, pos);
+                    if (pos < sv.size() && sv[pos] == '}') { ++pos; break; }
+                    if (!parse_json_string(sv, pos, field)) return false;
+                    skip_ws(sv, pos);
+                    if (pos >= sv.size() || sv[pos] != ':') return false;
+                    ++pos;
+                    skip_ws(sv, pos);
+                    if (field == "id") {
+                        if (!parse_json_int(sv, pos, at.id)) return false;
+                    } else if (field == "content") {
+                        if (!parse_json_string(sv, pos, at.content)) return false;
+                    } else if (field == "special") {
+                        if (sv.substr(pos, 4) == "true") { at.special = true; pos += 4; }
+                        else if (sv.substr(pos, 5) == "false") { at.special = false; pos += 5; }
+                        else return false;
+                    } else {
+                        if (!skip_json_value(sv, pos)) return false;
+                    }
+                    skip_ws(sv, pos);
+                    if (pos < sv.size() && sv[pos] == ',') ++pos;
+                }
+                if (!at.content.empty() && at.id >= 0) {
+                    added_tokens_.push_back(at);
+                    is_special_id_[at.id] = at.special;
+                    if (at.id > max_id) max_id = at.id;
+                }
+                skip_ws(sv, pos);
+                if (pos < sv.size() && sv[pos] == ',') ++pos;
+            }
+        } else if (top_key == "model" && pos < sv.size() && sv[pos] == '{') {
+            ++pos;
+            std::string mkey;
+            while (pos < sv.size()) {
+                skip_ws(sv, pos);
+                if (pos < sv.size() && sv[pos] == '}') { ++pos; break; }
+                if (!parse_json_string(sv, pos, mkey)) return false;
+                skip_ws(sv, pos);
+                if (pos >= sv.size() || sv[pos] != ':') return false;
+                ++pos;
+                skip_ws(sv, pos);
+
+                if (mkey == "vocab" && pos < sv.size() && sv[pos] == '{') {
+                    ++pos;
+                    std::string tok;
+                    while (pos < sv.size()) {
+                        skip_ws(sv, pos);
+                        if (pos < sv.size() && sv[pos] == '}') { ++pos; break; }
+                        if (!parse_json_string(sv, pos, tok)) return false;
+                        skip_ws(sv, pos);
+                        if (pos >= sv.size() || sv[pos] != ':') return false;
+                        ++pos;
+                        int32_t id = -1;
+                        if (!parse_json_int(sv, pos, id)) return false;
+                        token_to_id_.emplace(std::move(tok), id);
+                        if (id > max_id) max_id = id;
+                        skip_ws(sv, pos);
+                        if (pos < sv.size() && sv[pos] == ',') ++pos;
+                    }
+                } else if (mkey == "merges" && pos < sv.size() && sv[pos] == '[') {
+                    ++pos;
+                    while (pos < sv.size()) {
+                        skip_ws(sv, pos);
+                        if (pos < sv.size() && sv[pos] == ']') { ++pos; break; }
+                        if (sv[pos] == '[') {
+                            ++pos;
+                            skip_ws(sv, pos);
+                            std::string left, right;
+                            if (!parse_json_string(sv, pos, left)) return false;
+                            skip_ws(sv, pos);
+                            if (pos >= sv.size() || sv[pos] != ',') return false;
+                            ++pos;
+                            skip_ws(sv, pos);
+                            if (!parse_json_string(sv, pos, right)) return false;
+                            skip_ws(sv, pos);
+                            if (pos >= sv.size() || sv[pos] != ']') return false;
+                            ++pos;
+                            raw_merges.emplace_back(std::move(left), std::move(right));
+                        } else if (sv[pos] == '"') {
+                            std::string pair_str;
+                            if (!parse_json_string(sv, pos, pair_str)) return false;
+                            const size_t sp = pair_str.find(' ');
+                            if (sp != std::string::npos && sp > 0 && sp + 1 < pair_str.size()) {
+                                raw_merges.emplace_back(pair_str.substr(0, sp), pair_str.substr(sp + 1));
+                            }
+                        } else {
+                            return false;
+                        }
+                        skip_ws(sv, pos);
+                        if (pos < sv.size() && sv[pos] == ',') ++pos;
+                    }
+                } else {
+                    if (!skip_json_value(sv, pos)) return false;
+                }
+                skip_ws(sv, pos);
+                if (pos < sv.size() && sv[pos] == ',') ++pos;
+            }
+        } else {
+            if (!skip_json_value(sv, pos)) return false;
+        }
+
+        skip_ws(sv, pos);
+        if (pos < sv.size() && sv[pos] == ',') ++pos;
+    }
+
+    if (token_to_id_.empty() || max_id < 0) {
+        if (err_out) *err_out = "tokenizer.json has empty vocab: " + path;
+        return false;
+    }
+
+    // Register added tokens into token_to_id_ and id_to_token_.
+    for (const auto& at : added_tokens_) {
+        token_to_id_[at.content] = at.id;
+        if (at.id > max_id) max_id = at.id;
+    }
+
+    id_to_token_.assign(static_cast<size_t>(max_id) + 1, std::string{});
+    for (const auto& kv : token_to_id_) {
+        id_to_token_[static_cast<size_t>(kv.second)] = kv.first;
+    }
+
+    uint32_t rank = 0;
+    for (const auto& [left, right] : raw_merges) {
+        const auto it_a = token_to_id_.find(left);
+        const auto it_b = token_to_id_.find(right);
+        if (it_a != token_to_id_.end() && it_b != token_to_id_.end()) {
+            const auto it_m = token_to_id_.find(left + right);
+            if (it_m != token_to_id_.end()) {
+                const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(it_a->second)) << 32) |
+                                     static_cast<uint64_t>(static_cast<uint32_t>(it_b->second));
+                merge_table_.emplace(key, MergeEntry{rank, it_m->second});
+            }
+        }
+        ++rank;
+    }
+
+    std::sort(added_tokens_.begin(), added_tokens_.end(),
+              [](const AddedToken& a, const AddedToken& b) {
+                  return a.content.size() > b.content.size();
+              });
+    return !merge_table_.empty();
+}
+
 bool Qwen3Tokenizer::load(const std::string& tokenizer_dir, std::string* err_out) {
     loaded_ = false;
-    if (!parse_vocab_json(join_path(tokenizer_dir, "vocab.json"), err_out)) return false;
-    if (!parse_merges_txt(join_path(tokenizer_dir, "merges.txt"), err_out)) return false;
-    if (!parse_added_tokens(tokenizer_dir, err_out)) return false;
+    const std::string vocab_path = join_path(tokenizer_dir, "vocab.json");
+    const std::string merges_path = join_path(tokenizer_dir, "merges.txt");
+    const std::string tok_json_path = join_path(tokenizer_dir, "tokenizer.json");
+
+    std::error_code ec;
+    if (std::filesystem::exists(vocab_path, ec) && std::filesystem::exists(merges_path, ec)) {
+        if (!parse_vocab_json(vocab_path, err_out)) return false;
+        if (!parse_merges_txt(merges_path, err_out)) return false;
+        if (!parse_added_tokens(tokenizer_dir, err_out)) return false;
+    } else if (std::filesystem::exists(tok_json_path, ec)) {
+        if (!parse_tokenizer_json(tok_json_path, err_out)) return false;
+    } else {
+        if (err_out) *err_out = "Neither vocab.json+merges.txt nor tokenizer.json found in: " + tokenizer_dir;
+        return false;
+    }
     init_byte_tables();
 
     for (int b = 0; b < 256; ++b) {
@@ -835,6 +1037,50 @@ std::vector<int32_t> Qwen3Tokenizer::encode_krea2_prompt(
     std::vector<int32_t> prefix_ids = encode(kKrea2PromptPrefix);
     std::vector<int32_t> user_ids = encode(user_prompt);
     std::vector<int32_t> suffix_ids = encode(kKrea2PromptSuffix);
+
+    const size_t budget_user = (max_total > prefix_ids.size() + suffix_ids.size())
+                                   ? (max_total - prefix_ids.size() - suffix_ids.size())
+                                   : 0;
+    if (user_ids.size() > budget_user) {
+        user_ids.resize(budget_user);
+    }
+
+    std::vector<int32_t> result;
+    result.reserve(prefix_ids.size() + user_ids.size() + suffix_ids.size());
+    result.insert(result.end(), prefix_ids.begin(), prefix_ids.end());
+    result.insert(result.end(), user_ids.begin(), user_ids.end());
+    result.insert(result.end(), suffix_ids.begin(), suffix_ids.end());
+    return result;
+}
+
+std::vector<int32_t> Qwen3Tokenizer::encode_qwen21_t2i_prompt(
+    std::string_view user_prompt,
+    int* drop_prefix_out,
+    int max_output_tokens) const {
+    // Qwen-Image-2.1 pipeline replaces empty prompt with a single space.
+    std::string_view effective = user_prompt.empty() ? std::string_view(" ") : user_prompt;
+    const std::vector<int32_t> sys_ids = encode(kQwen21SystemBlock);
+    const int drop_prefix = static_cast<int>(sys_ids.size());
+    if (drop_prefix_out) *drop_prefix_out = drop_prefix;
+
+    const size_t max_total = static_cast<size_t>(std::max(1, max_output_tokens) + drop_prefix);
+
+    std::string full;
+    full.reserve(std::char_traits<char>::length(kQwen21PromptPrefix) +
+                 effective.size() +
+                 std::char_traits<char>::length(kQwen21PromptSuffix));
+    full.append(kQwen21PromptPrefix);
+    full.append(effective);
+    full.append(kQwen21PromptSuffix);
+
+    std::vector<int32_t> tokens = encode(full);
+    if (tokens.size() <= max_total) {
+        return tokens;
+    }
+
+    std::vector<int32_t> prefix_ids = encode(kQwen21PromptPrefix);
+    std::vector<int32_t> user_ids = encode(effective);
+    std::vector<int32_t> suffix_ids = encode(kQwen21PromptSuffix);
 
     const size_t budget_user = (max_total > prefix_ids.size() + suffix_ids.size())
                                    ? (max_total - prefix_ids.size() - suffix_ids.size())

@@ -393,8 +393,10 @@ void Qwen3TextEncoder::unload() noexcept {
 size_t Qwen3TextEncoder::output_bytes(int num_input_tokens, int drop_prefix) const noexcept {
     if (num_input_tokens <= drop_prefix) return 0;
     const size_t l_out = static_cast<size_t>(num_input_tokens - drop_prefix);
-    return l_out * static_cast<size_t>(Qwen3TextConfig::kNumTappedLayers) *
-           static_cast<size_t>(cfg_.hidden_size) * sizeof(uint16_t);
+    const size_t layers_out = (cfg_.output_mode == Qwen3OutputMode::LastLayerPreNorm)
+                                  ? 1ULL
+                                  : static_cast<size_t>(Qwen3TextConfig::kNumTappedLayers);
+    return l_out * layers_out * static_cast<size_t>(cfg_.hidden_size) * sizeof(uint16_t);
 }
 
 bool Qwen3TextEncoder::allocate_workspace(int seq_len, std::string* err_out) {
@@ -412,8 +414,8 @@ bool Qwen3TextEncoder::allocate_workspace(int seq_len, std::string* err_out) {
     const int max_L = std::max(seq_len, 64);
     constexpr size_t kAlign = 256;
 
-    const size_t max_w_elems = static_cast<size_t>(cfg_.intermediate_size) * cfg_.hidden_size; // 9728 * 2560
-    const size_t sz_dequant_w = align_up(max_w_elems * sizeof(uint16_t), kAlign);
+    const size_t max_w_elems = static_cast<size_t>(cfg_.intermediate_size) * cfg_.hidden_size;
+    const size_t sz_dequant_w = cfg_.is_bf16 ? 0ULL : align_up(max_w_elems * sizeof(uint16_t), kAlign);
     const size_t sz_h         = align_up(static_cast<size_t>(max_L) * cfg_.hidden_size * sizeof(uint16_t), kAlign);
     const size_t sz_xnorm     = align_up(static_cast<size_t>(max_L) * cfg_.hidden_size * sizeof(uint16_t), kAlign);
     const size_t sz_q         = align_up(static_cast<size_t>(max_L) * cfg_.q_dim() * sizeof(uint16_t), kAlign);
@@ -439,7 +441,7 @@ bool Qwen3TextEncoder::allocate_workspace(int seq_len, std::string* err_out) {
         return p;
     };
 
-    d_dequant_w_ = take(sz_dequant_w);
+    d_dequant_w_ = (sz_dequant_w > 0) ? take(sz_dequant_w) : nullptr;
     d_h_         = take(sz_h);
     d_xnorm_     = take(sz_xnorm);
     d_q_         = take(sz_q);
@@ -460,7 +462,8 @@ bool Qwen3TextEncoder::allocate_workspace(int seq_len, std::string* err_out) {
 bool Qwen3TextEncoder::load(
     const std::string& safetensors_path,
     int max_seq_len,
-    std::string* err_out) {
+    std::string* err_out,
+    Qwen3OutputMode output_mode) {
     unload();
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -468,25 +471,47 @@ bool Qwen3TextEncoder::load(
         return false;
     }
 
-    // 1. Validate CPU-mmap embed_tokens.weight [151936, 2560] BF16 (never copied to GPU!)
+    // 1. Auto-detect prefix (`model.language_model.` for HF/Diffusers Qwen3-VL vs `model.` for ComfyUI)
+    std::string model_prefix = "model.";
     const TensorInfo* embed_info = safetensors_.find("model.embed_tokens.weight");
     if (!embed_info) {
-        if (err_out) *err_out = "Missing tensor: model.embed_tokens.weight";
+        embed_info = safetensors_.find("model.language_model.embed_tokens.weight");
+        model_prefix = "model.language_model.";
+    }
+    if (!embed_info) {
+        if (err_out) *err_out = "Missing embed_tokens.weight (checked model.* and model.language_model.*)";
         unload();
         return false;
     }
-    if (embed_info->dtype != DType::BF16 ||
-        embed_info->shape.size() != 2 ||
-        embed_info->shape[0] != cfg_.vocab_size ||
-        embed_info->shape[1] != cfg_.hidden_size) {
-        if (err_out) *err_out = "Unexpected dtype/shape for model.embed_tokens.weight";
+    if (embed_info->dtype != DType::BF16 || embed_info->shape.size() != 2) {
+        if (err_out) *err_out = "Unexpected dtype/rank for embed_tokens.weight";
         unload();
         return false;
     }
+
+    // Auto-detect architecture dimensions & weight dtype (FP8 vs BF16) from layer 0
+    cfg_ = Qwen3TextConfig{};
+    cfg_.vocab_size = static_cast<int>(embed_info->shape[0]);
+    cfg_.hidden_size = static_cast<int>(embed_info->shape[1]);
+    cfg_.output_mode = output_mode;
+    cfg_.num_layers_run = (output_mode == Qwen3OutputMode::LastLayerPreNorm) ? 36 : 35;
+
+    const TensorInfo* probe_q = safetensors_.find(model_prefix + "layers.0.self_attn.q_proj.weight");
+    const TensorInfo* probe_gate = safetensors_.find(model_prefix + "layers.0.mlp.gate_proj.weight");
+    if (!probe_q || !probe_gate || probe_q->shape.size() != 2 || probe_gate->shape.size() != 2) {
+        if (err_out) *err_out = "Missing layer 0 q_proj/gate_proj in text encoder checkpoint";
+        unload();
+        return false;
+    }
+    cfg_.intermediate_size = static_cast<int>(probe_gate->shape[0]);
+    cfg_.is_bf16 = (probe_q->dtype == DType::BF16);
+    const DType linear_dtype = cfg_.is_bf16 ? DType::BF16 : DType::F8_E4M3;
+
     embed_tokens_host_ = reinterpret_cast<const uint16_t*>(safetensors_.data_ptr(*embed_info));
     cpu_embed_bytes_ = static_cast<size_t>(embed_info->nbytes());
 
-    // 2. Plan contiguous GPU allocation for layers 0..34 (skipping model.visual.*, layers.35, model.norm)
+    // 2. Plan contiguous GPU allocation for layers 0..(num_layers_run-1)
+    //    (skips model.visual.*, lm_head.*, and model.norm.*)
     struct CopyItem {
         const uint8_t* host_ptr = nullptr;
         size_t gpu_offset = 0;
@@ -555,7 +580,7 @@ bool Qwen3TextEncoder::load(
     std::vector<LayerOffsets> offsets(cfg_.num_layers_run);
 
     for (int i = 0; i < cfg_.num_layers_run; ++i) {
-        const std::string pfx = "model.layers." + std::to_string(i) + ".";
+        const std::string pfx = model_prefix + "layers." + std::to_string(i) + ".";
         LayerOffsets& lo = offsets[i];
 
         const TensorInfo* ti_in_ln = require_tensor(pfx + "input_layernorm.weight", DType::BF16, {cfg_.hidden_size});
@@ -563,13 +588,13 @@ bool Qwen3TextEncoder::load(
         const TensorInfo* ti_q_nm  = require_tensor(pfx + "self_attn.q_norm.weight", DType::BF16, {cfg_.head_dim});
         const TensorInfo* ti_k_nm  = require_tensor(pfx + "self_attn.k_norm.weight", DType::BF16, {cfg_.head_dim});
 
-        const TensorInfo* ti_q_w    = require_tensor(pfx + "self_attn.q_proj.weight", DType::F8_E4M3, {cfg_.q_dim(), cfg_.hidden_size});
-        const TensorInfo* ti_k_w    = require_tensor(pfx + "self_attn.k_proj.weight", DType::F8_E4M3, {cfg_.kv_dim(), cfg_.hidden_size});
-        const TensorInfo* ti_v_w    = require_tensor(pfx + "self_attn.v_proj.weight", DType::F8_E4M3, {cfg_.kv_dim(), cfg_.hidden_size});
-        const TensorInfo* ti_o_w    = require_tensor(pfx + "self_attn.o_proj.weight", DType::F8_E4M3, {cfg_.hidden_size, cfg_.q_dim()});
-        const TensorInfo* ti_gate_w = require_tensor(pfx + "mlp.gate_proj.weight", DType::F8_E4M3, {cfg_.intermediate_size, cfg_.hidden_size});
-        const TensorInfo* ti_up_w   = require_tensor(pfx + "mlp.up_proj.weight", DType::F8_E4M3, {cfg_.intermediate_size, cfg_.hidden_size});
-        const TensorInfo* ti_down_w = require_tensor(pfx + "mlp.down_proj.weight", DType::F8_E4M3, {cfg_.hidden_size, cfg_.intermediate_size});
+        const TensorInfo* ti_q_w    = require_tensor(pfx + "self_attn.q_proj.weight", linear_dtype, {cfg_.q_dim(), cfg_.hidden_size});
+        const TensorInfo* ti_k_w    = require_tensor(pfx + "self_attn.k_proj.weight", linear_dtype, {cfg_.kv_dim(), cfg_.hidden_size});
+        const TensorInfo* ti_v_w    = require_tensor(pfx + "self_attn.v_proj.weight", linear_dtype, {cfg_.kv_dim(), cfg_.hidden_size});
+        const TensorInfo* ti_o_w    = require_tensor(pfx + "self_attn.o_proj.weight", linear_dtype, {cfg_.hidden_size, cfg_.q_dim()});
+        const TensorInfo* ti_gate_w = require_tensor(pfx + "mlp.gate_proj.weight", linear_dtype, {cfg_.intermediate_size, cfg_.hidden_size});
+        const TensorInfo* ti_up_w   = require_tensor(pfx + "mlp.up_proj.weight", linear_dtype, {cfg_.intermediate_size, cfg_.hidden_size});
+        const TensorInfo* ti_down_w = require_tensor(pfx + "mlp.down_proj.weight", linear_dtype, {cfg_.hidden_size, cfg_.intermediate_size});
 
         if (!ti_in_ln || !ti_po_ln || !ti_q_nm || !ti_k_nm ||
             !ti_q_w || !ti_k_w || !ti_v_w || !ti_o_w || !ti_gate_w || !ti_up_w || !ti_down_w) {
@@ -577,15 +602,17 @@ bool Qwen3TextEncoder::load(
             return false;
         }
 
-        if (!read_scalar_f32(pfx + "self_attn.q_proj.weight_scale", lo.q_s) ||
-            !read_scalar_f32(pfx + "self_attn.k_proj.weight_scale", lo.k_s) ||
-            !read_scalar_f32(pfx + "self_attn.v_proj.weight_scale", lo.v_s) ||
-            !read_scalar_f32(pfx + "self_attn.o_proj.weight_scale", lo.o_s) ||
-            !read_scalar_f32(pfx + "mlp.gate_proj.weight_scale", lo.gate_s) ||
-            !read_scalar_f32(pfx + "mlp.up_proj.weight_scale", lo.up_s) ||
-            !read_scalar_f32(pfx + "mlp.down_proj.weight_scale", lo.down_s)) {
-            unload();
-            return false;
+        if (!cfg_.is_bf16) {
+            if (!read_scalar_f32(pfx + "self_attn.q_proj.weight_scale", lo.q_s) ||
+                !read_scalar_f32(pfx + "self_attn.k_proj.weight_scale", lo.k_s) ||
+                !read_scalar_f32(pfx + "self_attn.v_proj.weight_scale", lo.v_s) ||
+                !read_scalar_f32(pfx + "self_attn.o_proj.weight_scale", lo.o_s) ||
+                !read_scalar_f32(pfx + "mlp.gate_proj.weight_scale", lo.gate_s) ||
+                !read_scalar_f32(pfx + "mlp.up_proj.weight_scale", lo.up_s) ||
+                !read_scalar_f32(pfx + "mlp.down_proj.weight_scale", lo.down_s)) {
+                unload();
+                return false;
+            }
         }
 
         lo.input_ln = schedule_gpu_copy(ti_in_ln);
@@ -663,40 +690,44 @@ bool Qwen3TextEncoder::run_fp8_linear(
     std::string* err_out) {
     const int N = lin.out_features;
     const int K = lin.in_features;
-    const size_t n_elems = static_cast<size_t>(N) * K;
+    const void* w_bf16 = lin.d_weight;
 
-    // 1. Dequantize FP8 E4M3 weight -> BF16 scratch (bit-exact lossless conversion)
-    constexpr int kThreads = 256;
-    if ((n_elems & 15ULL) == 0) {
-        const size_t n_vec16 = n_elems >> 4;
-        const int blocks = static_cast<int>((n_vec16 + kThreads - 1) / kThreads);
-        dequant_fp8_e4m3_to_bf16_vec16_kernel<<<blocks, kThreads, 0, stream>>>(
-            lin.d_weight,
-            static_cast<__nv_bfloat16*>(d_dequant_w_),
-            n_vec16);
-    } else {
-        const int blocks = static_cast<int>((n_elems + kThreads - 1) / kThreads);
-        dequant_fp8_e4m3_to_bf16_scalar_kernel<<<blocks, kThreads, 0, stream>>>(
-            lin.d_weight,
-            static_cast<__nv_bfloat16*>(d_dequant_w_),
-            n_elems);
+    if (!cfg_.is_bf16) {
+        const size_t n_elems = static_cast<size_t>(N) * K;
+        // 1. Dequantize FP8 E4M3 weight -> BF16 scratch (bit-exact lossless conversion)
+        constexpr int kThreads = 256;
+        if ((n_elems & 15ULL) == 0) {
+            const size_t n_vec16 = n_elems >> 4;
+            const int blocks = static_cast<int>((n_vec16 + kThreads - 1) / kThreads);
+            dequant_fp8_e4m3_to_bf16_vec16_kernel<<<blocks, kThreads, 0, stream>>>(
+                lin.d_weight,
+                static_cast<__nv_bfloat16*>(d_dequant_w_),
+                n_vec16);
+        } else {
+            const int blocks = static_cast<int>((n_elems + kThreads - 1) / kThreads);
+            dequant_fp8_e4m3_to_bf16_scalar_kernel<<<blocks, kThreads, 0, stream>>>(
+                lin.d_weight,
+                static_cast<__nv_bfloat16*>(d_dequant_w_),
+                n_elems);
+        }
+        w_bf16 = d_dequant_w_;
     }
 
-    // 2. BF16 Tensor Core GEMM with FP32 accumulation & alpha = weight_scale:
+    // 2. BF16 Tensor Core GEMM with FP32 accumulation & alpha = weight_scale (1.0f for BF16):
     // Row-major: Y[M, N] = weight_scale * (X[M, K] @ W[N, K]^T) + beta * Y[M, N]
     // Col-major: Y_cm[N, M] = weight_scale * (W_cm[K, N]^T @ X_cm[K, M]) + beta * Y_cm[N, M]
     cublasHandle_t handle = static_cast<cublasHandle_t>(cublas_handle_);
-    const float alpha = lin.weight_scale;
+    const float alpha = cfg_.is_bf16 ? 1.0f : lin.weight_scale;
     const cublasStatus_t st = cublasGemmEx(
         handle,
         CUBLAS_OP_T,
         CUBLAS_OP_N,
         N, M, K,
         &alpha,
-        d_dequant_w_, CUDA_R_16BF, K,
-        d_in_bf16,    CUDA_R_16BF, K,
+        w_bf16,    CUDA_R_16BF, K,
+        d_in_bf16, CUDA_R_16BF, K,
         &beta,
-        d_out_bf16,   CUDA_R_16BF, N,
+        d_out_bf16, CUDA_R_16BF, N,
         CUBLAS_COMPUTE_32F,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
@@ -867,8 +898,9 @@ bool Qwen3TextEncoder::encode_tokens(
             return false;
         }
 
-        // 3h. Tap hidden state if layer_idx is in {1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34}
-        if (next_tap_slot < Qwen3TextConfig::kNumTappedLayers &&
+        // 3h. Tap hidden state for Tapped12 mode
+        if (cfg_.output_mode == Qwen3OutputMode::Tapped12 &&
+            next_tap_slot < Qwen3TextConfig::kNumTappedLayers &&
             layer_idx == Qwen3TextConfig::kTappedLayerIndices[next_tap_slot]) {
             tap_hidden_state_bf16_kernel<<<L_out, 256, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(d_h_),
@@ -879,6 +911,19 @@ bool Qwen3TextEncoder::encode_tokens(
                 Qwen3TextConfig::kNumTappedLayers,
                 cfg_.hidden_size);
             ++next_tap_slot;
+        }
+    }
+
+    // 3i. LastLayerPreNorm mode (Qwen-Image-2.1): copy layers.35 output [drop_prefix..L) directly
+    if (cfg_.output_mode == Qwen3OutputMode::LastLayerPreNorm) {
+        const __nv_bfloat16* src = static_cast<const __nv_bfloat16*>(d_h_) +
+                                   static_cast<size_t>(drop_prefix) * cfg_.hidden_size;
+        const size_t copy_bytes = static_cast<size_t>(L_out) * cfg_.hidden_size * sizeof(uint16_t);
+        if (!check_cuda(cudaMemcpyAsync(d_out_bf16, src, copy_bytes, cudaMemcpyDeviceToDevice, stream),
+                        "Qwen3TextEncoder::encode_tokens copy LastLayerPreNorm", err_out)) {
+            if (ev_start) cudaEventDestroy(ev_start);
+            if (ev_end) cudaEventDestroy(ev_end);
+            return false;
         }
     }
 
@@ -902,7 +947,9 @@ bool Qwen3TextEncoder::encode_tokens(
 
         result_out->num_input_tokens = L;
         result_out->num_output_tokens = L_out;
-        result_out->num_tapped_layers = Qwen3TextConfig::kNumTappedLayers;
+        result_out->num_tapped_layers = (cfg_.output_mode == Qwen3OutputMode::LastLayerPreNorm)
+                                            ? 1
+                                            : Qwen3TextConfig::kNumTappedLayers;
         result_out->hidden_size = cfg_.hidden_size;
         result_out->prefill_ms = ms;
     }

@@ -12,19 +12,27 @@
 
 namespace fk {
 
-// Verified Qwen3-VL-4B-Instruct Text Backbone Configuration
-// (confirmed against config.json & qwen3vl_4b_fp8_scaled.safetensors).
+enum class Qwen3OutputMode : uint8_t {
+    Tapped12 = 0,         // Krea-2: stack 12 tapped layers -> [L_out, 12, hidden_size] BF16
+    LastLayerPreNorm = 1  // Qwen-Image-2.1: last decoder layer (layers.35) pre-norm -> [L_out, hidden_size] BF16
+};
+
+// Verified Qwen3-VL Text Backbone Configuration
+// Supports both Qwen3-VL-4B FP8 (Krea-2: hidden=2560, inter=9728, Tapped12)
+// and Qwen3-VL-8B BF16 (Qwen-Image-2.1: hidden=4096, inter=12288, LastLayerPreNorm).
 struct Qwen3TextConfig {
     int vocab_size = 151936;
     int hidden_size = 2560;
     int intermediate_size = 9728;
     int num_layers_total = 36;      // layers.0 .. layers.35 in checkpoint
-    int num_layers_run = 35;        // Only layers.0 .. layers.34 needed (max tapped HF state = 35)
+    int num_layers_run = 35;        // 35 for Tapped12 (layers.0..34), 36 for LastLayerPreNorm (layers.0..35)
     int num_q_heads = 32;
     int num_kv_heads = 8;           // 4:1 GQA
     int head_dim = 128;             // q_dim = 4096, kv_dim = 1024
     float rms_norm_eps = 1e-6f;
     double rope_theta = 5000000.0;
+    Qwen3OutputMode output_mode = Qwen3OutputMode::Tapped12;
+    bool is_bf16 = false;
 
     // Krea-2 exact 12 tapped layers:
     // HF hidden_states indices {2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35}
@@ -60,11 +68,13 @@ public:
     Qwen3TextEncoder(const Qwen3TextEncoder&) = delete;
     Qwen3TextEncoder& operator=(const Qwen3TextEncoder&) = delete;
 
-    // Load FP8 text backbone weights (layers 0..34) onto GPU and mmap embed_tokens on CPU.
+    // Load FP8 or BF16 text backbone weights onto GPU and mmap embed_tokens on CPU.
+    // Auto-detects 4B FP8 (model.*) vs 8B BF16 (model.language_model.*).
     bool load(
         const std::string& safetensors_path,
         int max_seq_len = 546,
-        std::string* err_out = nullptr);
+        std::string* err_out = nullptr,
+        Qwen3OutputMode output_mode = Qwen3OutputMode::Tapped12);
 
     // Free all GPU weights, workspaces, cuBLAS handle, and close mmap (for staged low-VRAM mode).
     void unload() noexcept;

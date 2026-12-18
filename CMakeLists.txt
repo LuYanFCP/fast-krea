@@ -119,6 +119,7 @@ set(FK_TESTS
     test_core
     test_dit_e2e
     test_qwen21_dit
+    test_qwen21_encoder
     test_vae
     test_encoder
     test_lora
