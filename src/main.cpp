@@ -19,9 +19,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -79,7 +81,135 @@ struct CliOptions {
     int vae_tile_overlap = 8;
     bool interactive = false;
     bool serve = false;   // JSON-lines request/response server on stdin/stdout
+    bool enable_prompt_cache = true; // Cache Qwen3-VL tapped hiddens in RAM + temp disk
     fk::LoraMode lora_mode = fk::LoraMode::Side; // side = runtime BF16 branch (default), merge = fuse at load
+};
+
+// Two-tier Prompt Embedding Cache (in-memory map + temp-dir binary files) to skip Qwen3-VL
+// cold load & encode (~9.7 s in Staged mode) when re-running the same prompt with new seeds/res/LoRA.
+struct PromptCacheHeader {
+    uint32_t magic = 0x43504B46u; // "FKPC"
+    uint32_t version = 1u;
+    uint64_t key_hash = 0;
+    int32_t tokens_in = 0;
+    int32_t tokens_out = 0;
+    uint64_t payload_bytes = 0;
+};
+
+uint64_t fnv1a_hash64(std::string_view s, uint64_t seed = 14695981039346656037ULL) noexcept {
+    uint64_t h = seed;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+class PromptEmbeddingCache {
+public:
+    void init(const std::string& te_path, bool enabled) {
+        enabled_ = enabled;
+        if (!enabled_) return;
+        std::error_code ec;
+        const auto fsize = std::filesystem::file_size(te_path, ec);
+        te_sig_ = std::filesystem::path(te_path).filename().string() + "|" +
+                  std::to_string(ec ? 0ULL : static_cast<uint64_t>(fsize)) + "|";
+        cache_dir_ = std::filesystem::temp_directory_path(ec) / "fast_krea_prompt_cache";
+        if (!ec) {
+            std::filesystem::create_directories(cache_dir_, ec);
+        } else {
+            cache_dir_.clear();
+        }
+    }
+
+    uint64_t make_key(const std::string& prompt) const noexcept {
+        return fnv1a_hash64(prompt, fnv1a_hash64(te_sig_));
+    }
+
+    // Returns "mem", "disk", or nullptr on miss.
+    const char* try_get(
+        const std::string& prompt,
+        int expected_tokens_in,
+        int expected_tokens_out,
+        size_t expected_bytes,
+        std::vector<uint8_t>& out_bytes) {
+        if (!enabled_) return nullptr;
+        const uint64_t key = make_key(prompt);
+        auto it = mem_.find(key);
+        if (it != mem_.end() &&
+            it->second.tokens_in == expected_tokens_in &&
+            it->second.tokens_out == expected_tokens_out &&
+            it->second.bytes.size() == expected_bytes) {
+            out_bytes = it->second.bytes;
+            return "mem";
+        }
+        if (cache_dir_.empty()) return nullptr;
+        const auto path = entry_path(key);
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) return nullptr;
+        PromptCacheHeader hdr{};
+        if (!ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) return nullptr;
+        if (hdr.magic != 0x43504B46u || hdr.version != 1u || hdr.key_hash != key ||
+            hdr.tokens_in != expected_tokens_in || hdr.tokens_out != expected_tokens_out ||
+            hdr.payload_bytes != expected_bytes) {
+            return nullptr;
+        }
+        out_bytes.resize(expected_bytes);
+        if (!ifs.read(reinterpret_cast<char*>(out_bytes.data()), static_cast<std::streamsize>(expected_bytes))) {
+            out_bytes.clear();
+            return nullptr;
+        }
+        // Populate in-memory tier for subsequent requests in --serve / --interactive
+        mem_[key] = MemEntry{expected_tokens_in, expected_tokens_out, out_bytes};
+        return "disk";
+    }
+
+    void put(
+        const std::string& prompt,
+        int tokens_in,
+        int tokens_out,
+        const void* data,
+        size_t nbytes) {
+        if (!enabled_ || !data || nbytes == 0) return;
+        const uint64_t key = make_key(prompt);
+        std::vector<uint8_t> copy(nbytes);
+        std::memcpy(copy.data(), data, nbytes);
+        // Cap in-memory cache to 16 entries (~30-150 MiB) to keep host RAM lean
+        if (mem_.size() >= 16 && mem_.find(key) == mem_.end()) {
+            mem_.erase(mem_.begin());
+        }
+        mem_[key] = MemEntry{tokens_in, tokens_out, std::move(copy)};
+
+        if (cache_dir_.empty()) return;
+        const auto path = entry_path(key);
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (!ofs) return;
+        PromptCacheHeader hdr{};
+        hdr.key_hash = key;
+        hdr.tokens_in = tokens_in;
+        hdr.tokens_out = tokens_out;
+        hdr.payload_bytes = nbytes;
+        ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(nbytes));
+    }
+
+private:
+    struct MemEntry {
+        int tokens_in = 0;
+        int tokens_out = 0;
+        std::vector<uint8_t> bytes;
+    };
+
+    std::filesystem::path entry_path(uint64_t key) const {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%016llx.fkpc", static_cast<unsigned long long>(key));
+        return cache_dir_ / buf;
+    }
+
+    bool enabled_ = false;
+    std::string te_sig_;
+    std::filesystem::path cache_dir_;
+    std::unordered_map<uint64_t, MemEntry> mem_;
 };
 
 // One generation request (CLI batch prompt or a single --serve JSON request).
@@ -146,6 +276,7 @@ void print_usage(const char* argv0) {
         "  --fp4-mode <all|mixed>        all = quantized Tensor Cores on all linears (fastest)\n"
         "                                mixed = respect full_precision_matrix_mult metadata\n"
         "  --no-cuda-graph               Disable CUDA Graph capture for DiT steps\n"
+        "  --no-prompt-cache             Disable Qwen3-VL prompt embedding cache (RAM + disk)\n"
         "  --fp8-attn                    Use Blackwell sm_120 FP8 E4M3 FlashAttention-2 (~290+ TFLOPS)\n"
         "  --staged                      Force staged low-VRAM residency (TE -> DiT -> VAE)\n"
         "  --resident                    Force all-resident VRAM mode (zero model swap)\n"
@@ -231,6 +362,8 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             }
         } else if (a == "--no-cuda-graph") {
             opt.use_cuda_graph = false;
+        } else if (a == "--no-prompt-cache") {
+            opt.enable_prompt_cache = false;
         } else if (a == "--fp8-attn") {
             opt.use_fp8_attn = true;
         } else if (a == "--staged") {
@@ -477,6 +610,8 @@ int main(int argc, char** argv) {
     fk::Qwen3TextEncoder te;
     fk::Krea2DitEngine dit;
     fk::QwenImageVaeDecoder vae;
+    PromptEmbeddingCache prompt_cache;
+    prompt_cache.init(opt.te_path, opt.enable_prompt_cache);
 
     if (!use_staged) {
         auto t0 = Clock::now();
@@ -580,51 +715,84 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Stage 1: Qwen3-VL FP8 Text Encode -> [L_out, 12, 2560] BF16
-        if (use_staged && !te.is_loaded()) {
-            const int max_te_len = std::max({L_in, L_neg_in, 64});
-            if (!te.load(opt.te_path, max_te_len, &err)) {
-                return fail("TE load failed: " + err);
-            }
-        }
-        size_t hiddens_bytes = te.output_bytes(L_in, fk::Qwen3Tokenizer::kPrefixDropTokens);
+        // Stage 1: Qwen3-VL FP8 Text Encode -> [L_out, 12, 2560] BF16 (with RAM + disk prompt cache)
+        const size_t hiddens_bytes = te.output_bytes(L_in, fk::Qwen3Tokenizer::kPrefixDropTokens);
         __nv_bfloat16* d_hiddens = nullptr;
         if (cudaMalloc(&d_hiddens, hiddens_bytes) != cudaSuccess) {
             return fail("cudaMalloc failed for TE hiddens (" + std::to_string(hiddens_bytes) + " bytes)");
         }
 
-        fk::TextEncodeResult te_res{};
         auto t_te0 = Clock::now();
-        if (!te.encode_tokens(tokens, d_hiddens, fk::Qwen3Tokenizer::kPrefixDropTokens, stream, &te_res, &err)) {
-            cudaFree(d_hiddens);
-            return fail("TE encode failed: " + err);
-        }
+        std::vector<uint8_t> cached_pos_bytes;
+        const char* pos_hit = prompt_cache.try_get(req.prompt, L_in, L_out, hiddens_bytes, cached_pos_bytes);
+
+        std::vector<uint8_t> cached_neg_bytes;
+        const char* neg_hit = nullptr;
+        size_t neg_bytes = 0;
         if (need_te_neg) {
-            size_t neg_bytes = te.output_bytes(L_neg_in, fk::Qwen3Tokenizer::kPrefixDropTokens);
-            __nv_bfloat16* d_neg_hid = nullptr;
-            if (cudaMalloc(&d_neg_hid, neg_bytes) != cudaSuccess) {
-                cudaFree(d_hiddens);
-                return fail("cudaMalloc failed for negative TE hiddens");
+            neg_bytes = te.output_bytes(L_neg_in, fk::Qwen3Tokenizer::kPrefixDropTokens);
+            neg_hit = prompt_cache.try_get(req.neg_prompt, L_neg_in, cached_L_neg_out, neg_bytes, cached_neg_bytes);
+            if (neg_hit) {
+                h_neg_hiddens_cache.resize(neg_bytes / sizeof(__nv_bfloat16));
+                std::memcpy(h_neg_hiddens_cache.data(), cached_neg_bytes.data(), neg_bytes);
             }
-            fk::TextEncodeResult neg_res{};
-            if (!te.encode_tokens(neg_tokens, d_neg_hid, fk::Qwen3Tokenizer::kPrefixDropTokens, stream, &neg_res, &err)) {
+        }
+
+        const bool need_te_run = (!pos_hit) || (need_te_neg && !neg_hit);
+        if (need_te_run) {
+            if (use_staged && !te.is_loaded()) {
+                const int max_te_len = std::max({L_in, L_neg_in, 64});
+                if (!te.load(opt.te_path, max_te_len, &err)) {
+                    cudaFree(d_hiddens);
+                    return fail("TE load failed: " + err);
+                }
+            }
+            if (!pos_hit) {
+                fk::TextEncodeResult te_res{};
+                if (!te.encode_tokens(tokens, d_hiddens, fk::Qwen3Tokenizer::kPrefixDropTokens, stream, &te_res, &err)) {
+                    cudaFree(d_hiddens);
+                    return fail("TE encode failed: " + err);
+                }
+                if (opt.enable_prompt_cache) {
+                    cached_pos_bytes.resize(hiddens_bytes);
+                    cudaMemcpyAsync(cached_pos_bytes.data(), d_hiddens, hiddens_bytes, cudaMemcpyDeviceToHost, stream);
+                }
+            } else {
+                cudaMemcpyAsync(d_hiddens, cached_pos_bytes.data(), hiddens_bytes, cudaMemcpyHostToDevice, stream);
+            }
+            if (need_te_neg && !neg_hit) {
+                __nv_bfloat16* d_neg_hid = nullptr;
+                if (cudaMalloc(&d_neg_hid, neg_bytes) != cudaSuccess) {
+                    cudaFree(d_hiddens);
+                    return fail("cudaMalloc failed for negative TE hiddens");
+                }
+                fk::TextEncodeResult neg_res{};
+                if (!te.encode_tokens(neg_tokens, d_neg_hid, fk::Qwen3Tokenizer::kPrefixDropTokens, stream, &neg_res, &err)) {
+                    cudaFree(d_neg_hid);
+                    cudaFree(d_hiddens);
+                    return fail("TE negative encode failed: " + err);
+                }
+                h_neg_hiddens_cache.resize(neg_bytes / sizeof(__nv_bfloat16));
+                cudaMemcpyAsync(h_neg_hiddens_cache.data(), d_neg_hid, neg_bytes, cudaMemcpyDeviceToHost, stream);
+                cudaStreamSynchronize(stream);
                 cudaFree(d_neg_hid);
-                cudaFree(d_hiddens);
-                return fail("TE negative encode failed: " + err);
+                prompt_cache.put(req.neg_prompt, L_neg_in, cached_L_neg_out, h_neg_hiddens_cache.data(), neg_bytes);
+            } else {
+                cudaStreamSynchronize(stream);
             }
-            h_neg_hiddens_cache.resize(neg_bytes / sizeof(__nv_bfloat16));
-            cudaMemcpyAsync(h_neg_hiddens_cache.data(), d_neg_hid, neg_bytes, cudaMemcpyDeviceToHost, stream);
-            cudaStreamSynchronize(stream);
-            cudaFree(d_neg_hid);
+            if (!pos_hit && opt.enable_prompt_cache) {
+                prompt_cache.put(req.prompt, L_in, L_out, cached_pos_bytes.data(), hiddens_bytes);
+            }
+            if (use_staged) {
+                te.unload();
+                budget.refresh();
+            }
         } else {
+            cudaMemcpyAsync(d_hiddens, cached_pos_bytes.data(), hiddens_bytes, cudaMemcpyHostToDevice, stream);
             cudaStreamSynchronize(stream);
+            std::printf("  [PromptCache] Hit (%s): skipped Qwen3-VL load & encode\n", pos_hit);
         }
         double te_ms = elapsed_ms(t_te0, Clock::now());
-
-        if (use_staged) {
-            te.unload();
-            budget.refresh();
-        }
 
         // Stage 2: Krea-2 DiT TextFusion (cached once) + FlowMatch Euler Sampling
         if (use_staged && !dit.is_loaded()) {
