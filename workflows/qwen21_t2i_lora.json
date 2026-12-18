@@ -1,0 +1,129 @@
+{
+  "last_node_id": 4,
+  "last_link_id": 3,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "FastKreaLora",
+      "pos": [60, 120],
+      "size": [320, 90],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "outputs": [
+        {
+          "name": "lora",
+          "type": "FK_LORA",
+          "links": [1],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "FastKreaLora"
+      },
+      "widgets_values": [
+        "auto",
+        0.8
+      ]
+    },
+    {
+      "id": 2,
+      "type": "FastKreaLoraStack",
+      "pos": [430, 120],
+      "size": [240, 160],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        { "name": "lora_1", "type": "FK_LORA", "link": 1 },
+        { "name": "lora_2", "type": "FK_LORA", "link": null },
+        { "name": "lora_3", "type": "FK_LORA", "link": null },
+        { "name": "lora_4", "type": "FK_LORA", "link": null },
+        { "name": "lora_5", "type": "FK_LORA", "link": null },
+        { "name": "lora_6", "type": "FK_LORA", "link": null }
+      ],
+      "outputs": [
+        {
+          "name": "loras",
+          "type": "FK_LORAS",
+          "links": [2],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "FastKreaLoraStack"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 3,
+      "type": "FastQwen21Sampler",
+      "pos": [730, 80],
+      "size": [420, 460],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        { "name": "loras", "type": "FK_LORAS", "link": 2 },
+        { "name": "ref_image_1", "type": "IMAGE", "link": null },
+        { "name": "ref_image_2", "type": "IMAGE", "link": null },
+        { "name": "ref_image_3", "type": "IMAGE", "link": null },
+        { "name": "ref_image_4", "type": "IMAGE", "link": null }
+      ],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "links": [3],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "FastQwen21Sampler"
+      },
+      "widgets_values": [
+        "A capybara wearing a wizard hat, reading an ancient glowing book by candlelight in a cozy wooden library, oil painting, warm golden lighting, ultra detailed",
+        "qwen_image_2.1_turbo",
+        1024,
+        1024,
+        42,
+        "randomize",
+        -1,
+        "auto",
+        true,
+        ""
+      ]
+    },
+    {
+      "id": 4,
+      "type": "SaveImage",
+      "pos": [1210, 80],
+      "size": [380, 420],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        { "name": "images", "type": "IMAGE", "link": 3 }
+      ],
+      "properties": {},
+      "widgets_values": [
+        "fast_qwen21_t2i"
+      ]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "FK_LORA"],
+    [2, 2, 0, 3, 0, "FK_LORAS"],
+    [3, 3, 0, 4, 0, "IMAGE"]
+  ],
+  "groups": [
+    {
+      "title": "Optional LoRA (Bypass or disconnect if not using LoRA)",
+      "bounding": [40, 50, 650, 260],
+      "color": "#3f789e"
+    }
+  ],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

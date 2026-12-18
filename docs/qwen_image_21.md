@@ -49,7 +49,7 @@ Place the official `Qwen/Qwen-Image-2.1-Turbo` snapshot in `models/qwen_image_2.
   - **Resident linears & resident blocks (`0..R-1`)**: Lossless BF16 weight-space merge on GPU at load time (`W += scale * B @ A`), adding **0 ms runtime overhead** and **0 extra VRAM**.
   - **Streamed blocks (`R..31`)**: Runtime GPU BF16 side-branch (`y += scale * (x @ A^T) @ B^T`), keeping `mmap` base weights 100% read-only with **0 extra host RAM**.
   - Pass `--lora-mode side` to run GPU BF16 side-branch on all 32 transformer blocks.
-- **ComfyUI**: Connect `Fast Krea 2 LoRA` or `Fast Krea 2 LoRA Stack` into the optional `loras` input of `Fast Qwen-Image 2.1 Turbo Sampler (T2I / I2I)`.
+- **ComfyUI**: Connect `Fast Common LoRA` or `Fast Common LoRA Stack` into the optional `loras` input of `Fast Qwen-Image 2.1 Turbo Sampler (T2I / I2I)`.
 
 Dimensions are automatically aligned to multiples of 32 (`16 × 2`). Strict staged residency (`VAE Enc -> ViT -> VLM -> DiT -> VAE Dec`) guarantees zero WDDM VRAM spillover on 16 GB GPUs.
 

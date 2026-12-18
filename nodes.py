@@ -26,6 +26,9 @@ except ImportError:  # pragma: no cover - allows importing outside ComfyUI
     folder_paths = None
 
 CATEGORY = "fast-krea"
+CATEGORY_COMMON = "fast-krea/common"
+CATEGORY_KREA2 = "fast-krea/krea2"
+CATEGORY_QWEN21 = "fast-krea/qwen21"
 AUTO = "auto"
 PLUGIN_DIR = Path(__file__).resolve().parent
 
@@ -182,7 +185,7 @@ class FastKreaModelLoader:
     RETURN_TYPES = ("FK_ENGINE",)
     RETURN_NAMES = ("engine",)
     FUNCTION = "load"
-    CATEGORY = CATEGORY
+    CATEGORY = CATEGORY_KREA2
 
     def load(self, model_dir, dit, text_encoder, tokenizer_dir, vae, residency,
              max_resident_blocks, executable, lora_mode="side", prompt_cache=True, loras=None):
@@ -222,7 +225,7 @@ class FastKreaModelLoader:
 
 
 class FastKreaLora:
-    """Picks a single LoRA from ComfyUI's models/loras folder."""
+    """Common LoRA selector shared by Krea-2 and Qwen-Image-2.1-Turbo (from ComfyUI's models/loras)."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -236,7 +239,7 @@ class FastKreaLora:
     RETURN_TYPES = ("FK_LORA",)
     RETURN_NAMES = ("lora",)
     FUNCTION = "select"
-    CATEGORY = CATEGORY
+    CATEGORY = CATEGORY_COMMON
 
     def select(self, lora, strength):
         if lora == AUTO:
@@ -261,7 +264,7 @@ class FastKreaLora:
 
 
 class FastKreaLoraStack:
-    """Stacks up to 6 LoRAs (merged into the DiT weights at load time)."""
+    """Common LoRA stack (up to 6 LoRAs) shared by Krea-2 and Qwen-Image-2.1-Turbo."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -273,7 +276,7 @@ class FastKreaLoraStack:
     RETURN_TYPES = ("FK_LORAS",)
     RETURN_NAMES = ("loras",)
     FUNCTION = "stack"
-    CATEGORY = CATEGORY
+    CATEGORY = CATEGORY_COMMON
 
     def stack(self, **kwargs):
         loras = [kwargs[f"lora_{i}"] for i in range(1, 7) if kwargs.get(f"lora_{i}")]
@@ -310,7 +313,7 @@ class FastKreaSampler:
     RETURN_TYPES = ("IMAGE",)
     RETURN_NAMES = ("image",)
     FUNCTION = "generate"
-    CATEGORY = CATEGORY
+    CATEGORY = CATEGORY_KREA2
 
     def generate(self, engine, prompt, width, height, steps, seed, cfg, mu, fp4_mode,
                  attention, cuda_graph, tiled_vae, negative_prompt="", lora_scale=1.0, unload_after=False):
@@ -391,7 +394,7 @@ class FastQwen21Sampler:
     RETURN_TYPES = ("IMAGE",)
     RETURN_NAMES = ("image",)
     FUNCTION = "generate"
-    CATEGORY = CATEGORY
+    CATEGORY = CATEGORY_QWEN21
 
     def generate(
         self,
@@ -434,7 +437,12 @@ class FastQwen21Sampler:
                     save_image_tensor(ref_img, ref_path)
                     ref_paths.append(ref_path)
 
-            lora_list = list(loras) if loras else []
+            lora_list: List[Tuple[str, float]] = []
+            for spec in (loras or []):
+                if isinstance(spec, dict) and spec.get("path"):
+                    lora_list.append((str(spec["path"]), float(spec.get("strength", 1.0))))
+                elif isinstance(spec, (tuple, list)) and len(spec) >= 2 and spec[0]:
+                    lora_list.append((str(spec[0]), float(spec[1])))
             t0 = time.time()
             reply = ENGINE.generate_qwen21(
                 prompt=str(prompt),
@@ -485,7 +493,7 @@ class FastKreaUnload:
     RETURN_TYPES = ("IMAGE",)
     RETURN_NAMES = ("image",)
     FUNCTION = "unload"
-    CATEGORY = CATEGORY
+    CATEGORY = CATEGORY_COMMON
 
     def unload(self, image):
         ENGINE.shutdown()
@@ -503,9 +511,9 @@ NODE_CLASS_MAPPINGS = {
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "FastKreaModelLoader": "Fast Krea 2 Model Loader",
-    "FastKreaLora": "Fast Krea 2 LoRA",
-    "FastKreaLoraStack": "Fast Krea 2 LoRA Stack",
+    "FastKreaLora": "Fast Common LoRA",
+    "FastKreaLoraStack": "Fast Common LoRA Stack",
     "FastKreaSampler": "Fast Krea 2 Sampler",
     "FastQwen21Sampler": "Fast Qwen-Image 2.1 Turbo Sampler (T2I / I2I)",
-    "FastKreaUnload": "Fast Krea Unload / Free VRAM",
+    "FastKreaUnload": "Fast Common Unload / Free VRAM",
 }

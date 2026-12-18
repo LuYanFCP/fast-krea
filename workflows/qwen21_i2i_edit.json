@@ -1,0 +1,84 @@
+{
+  "last_node_id": 3,
+  "last_link_id": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadImage",
+      "pos": [60, 80],
+      "size": [320, 360],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "outputs": [
+        { "name": "IMAGE", "type": "IMAGE", "links": [1], "slot_index": 0 },
+        { "name": "MASK", "type": "MASK", "links": null }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "FastQwen21Sampler",
+      "pos": [440, 80],
+      "size": [420, 460],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        { "name": "loras", "type": "FK_LORAS", "link": null },
+        { "name": "ref_image_1", "type": "IMAGE", "link": 1 },
+        { "name": "ref_image_2", "type": "IMAGE", "link": null },
+        { "name": "ref_image_3", "type": "IMAGE", "link": null },
+        { "name": "ref_image_4", "type": "IMAGE", "link": null }
+      ],
+      "outputs": [
+        { "name": "image", "type": "IMAGE", "links": [2], "slot_index": 0 }
+      ],
+      "properties": {
+        "Node name for S&R": "FastQwen21Sampler"
+      },
+      "widgets_values": [
+        "Make the character wear stylish round gold-rimmed glasses and a cozy red scarf, keep the face, hair, lighting, and background completely consistent",
+        "qwen_image_2.1_turbo",
+        1024,
+        1024,
+        42,
+        "randomize",
+        -1,
+        "auto",
+        true,
+        ""
+      ]
+    },
+    {
+      "id": 3,
+      "type": "SaveImage",
+      "pos": [920, 80],
+      "size": [380, 420],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        { "name": "images", "type": "IMAGE", "link": 2 }
+      ],
+      "properties": {},
+      "widgets_values": [
+        "fast_qwen21_i2i"
+      ]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 1, "IMAGE"],
+    [2, 2, 0, 3, 0, "IMAGE"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}
