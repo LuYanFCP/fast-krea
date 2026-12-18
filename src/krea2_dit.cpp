@@ -875,35 +875,20 @@ bool Krea2DitEngine::load_weights(
         }
     }
 
-    // 3. Determine num_resident_blocks_ (R in VRAM, N_blocks - R in Pinned Host RAM)
+    // 3. Determine target num_resident_blocks_ from WDDM VRAM budget
+    //    (actual allocation below gracefully steps down R if Windows WDDM commit charge is tight,
+    //     so we never falsely starve VRAM via upfront ullAvailPageFile estimates AND never OOM).
     const size_t single_blk_bytes = block_blob_layout_.total_bytes;
     int R = N_blocks;
     if (max_resident_blocks >= 0) {
         R = std::min(max_resident_blocks, N_blocks);
     } else if (budget != nullptr) {
-        size_t avail = budget->remaining_budget_bytes();
+        const size_t avail = budget->remaining_budget_bytes();
         const int res_h = std::max(reserve_latent_h, 128);
         const int res_w = std::max(reserve_latent_w, 128);
         const int res_txt = std::max(reserve_txt_tokens, 256);
         const size_t runtime_reserve = estimate_activation_arena_bytes(res_h, res_w, res_txt) +
                                        CublasLtEngine::kDefaultWorkspaceBytes;
-#ifdef _WIN32
-        // On Windows WDDM, cudaMalloc reserves matching system commit charge alongside VRAM.
-        // Cap auto residency by remaining commit limit so PinnedRingStreamer never OOMs.
-        MEMORYSTATUSEX ms{};
-        ms.dwLength = sizeof(ms);
-        if (GlobalMemoryStatusEx(&ms)) {
-            const size_t ring_and_guard =
-                static_cast<size_t>(PinnedRingStreamer::kMaxSlots) * single_blk_bytes +
-                1024ULL * 1024ULL * 1024ULL; // 1 GiB OS commit safety guard
-            if (ms.ullAvailPageFile > ring_and_guard) {
-                const size_t commit_cap = static_cast<size_t>(ms.ullAvailPageFile) - ring_and_guard;
-                if (commit_cap < avail) avail = commit_cap;
-            } else {
-                avail = 0;
-            }
-        }
-#endif
         const size_t all_res_need = fixed_pool_bytes + static_cast<size_t>(N_blocks) * single_blk_bytes + runtime_reserve;
         if (all_res_need <= avail) {
             R = N_blocks;
@@ -919,88 +904,122 @@ bool Krea2DitEngine::load_weights(
             }
         }
     }
-    num_resident_blocks_ = R;
-    const int S = N_blocks - R;
 
-    // 4. Allocate GPU weight_pool_, optional AsyncWeightStreamer (2 slots), and PinnedHostBuffer
-    const size_t pool_size = fixed_pool_bytes + static_cast<size_t>(R) * single_blk_bytes;
-    if (budget && !budget->try_reserve(pool_size)) {
-        if (err_out) *err_out = "DiT resident weight pool exceeds WDDM VRAM budget";
-        unload();
-        return false;
-    }
-
-    void* raw_pool = nullptr;
-    cudaError_t cerr = cudaMalloc(&raw_pool, pool_size);
-    if (cerr != cudaSuccess) {
-        if (budget) budget->release(pool_size);
-        if (err_out) *err_out = std::string("cudaMalloc(weight_pool) failed: ") + cudaGetErrorString(cerr);
-        unload();
-        return false;
-    }
-    weight_pool_ = static_cast<uint8_t*>(raw_pool);
-    weight_pool_bytes_ = pool_size;
+    // 4. Allocate GPU weight_pool_, optional AsyncWeightStreamer (2 slots), and PinnedRingStreamer / PinnedHostBuffer
+    //    with automatic R step-down if Windows WDDM commit charge or VRAM allocation fails.
     budget_ = budget;
+    cudaError_t cerr = cudaSuccess;
+    std::string alloc_err;
+    bool alloc_ok = false;
+    int S = 0;
+    for (int try_R = R; try_R >= 0; --try_R) {
+        alloc_err.clear();
+        const int try_S = N_blocks - try_R;
+        const size_t pool_size = fixed_pool_bytes + static_cast<size_t>(try_R) * single_blk_bytes;
+        const bool try_ring = (try_S > PinnedRingStreamer::kNumSlots) &&
+                              (!has_loras || lora_mode_ == LoraMode::Side);
 
-    // Use 3-slot PinnedRingStreamer (mmap -> 3-slot pinned ring -> 2-slot GPU) whenever we stream
-    // more blocks than the ring holds AND streamed base weights stay read-only (no LoRA or Side mode).
-    use_pinned_ring_ = (S > PinnedRingStreamer::kNumSlots) &&
-                       (!has_loras || lora_mode_ == LoraMode::Side);
-
-    if (S > 0) {
-        if (!streamer_.init(single_blk_bytes, budget, err_out)) {
-            unload();
-            return false;
+        bool reserved = false;
+        if (budget) {
+            if (!budget->try_reserve(pool_size)) {
+                alloc_err = "DiT resident weight pool exceeds WDDM VRAM budget";
+                continue;
+            }
+            reserved = true;
         }
-        if (use_pinned_ring_) {
-            num_pagecache_blocks_ = S;
+
+        void* raw_pool = nullptr;
+        cerr = cudaMalloc(&raw_pool, pool_size);
+        if (cerr != cudaSuccess) {
+            cudaGetLastError();
+            if (reserved) budget->release(pool_size);
+            alloc_err = std::string("cudaMalloc(weight_pool) failed: ") + cudaGetErrorString(cerr);
+            continue;
+        }
+
+        weight_pool_ = static_cast<uint8_t*>(raw_pool);
+        weight_pool_bytes_ = pool_size;
+        num_resident_blocks_ = try_R;
+        use_pinned_ring_ = try_ring;
+        S = try_S;
+
+        bool stream_ok = true;
+        if (try_S > 0) {
+            if (!streamer_.init(single_blk_bytes, budget, &alloc_err)) {
+                stream_ok = false;
+            } else if (try_ring) {
+                auto pack_cb = [this](int blk_idx, uint8_t* dst) {
+                    this->pack_block_from_mmap(blk_idx, dst);
+                };
+                if (!pinned_ring_.init(single_blk_bytes, std::move(pack_cb), &alloc_err)) {
+                    stream_ok = false;
+                }
+            } else {
+                if (!pinned_stream_blocks_.allocate(static_cast<size_t>(try_S) * single_blk_bytes, &alloc_err)) {
+                    stream_ok = false;
+                }
+            }
+        }
+
+        if (stream_ok) {
+            alloc_ok = true;
+            R = try_R;
+            break;
+        }
+
+        // Release partial allocations and step down try_R to free WDDM commit charge + VRAM
+        pinned_ring_.destroy();
+        pinned_stream_blocks_.free();
+        streamer_.destroy();
+        cudaFree(weight_pool_);
+        weight_pool_ = nullptr;
+        weight_pool_bytes_ = 0;
+        if (reserved) budget->release(pool_size);
+        cudaGetLastError();
+    }
+
+    if (!alloc_ok) {
+        if (err_out) *err_out = alloc_err.empty() ? "Failed to allocate DiT weight pool" : alloc_err;
+        unload();
+        return false;
+    }
+
+    if (S > 0 && use_pinned_ring_) {
+        num_pagecache_blocks_ = S;
 #ifdef _WIN32
-            // Prevent OS page-cache LRU thrashing when streamed blocks exceed available physical RAM:
-            // keep the front K blocks hot in mmap page cache and read overflow tail blocks with
-            // FILE_FLAG_NO_BUFFERING so they never evict the hot front blocks.
-            MEMORYSTATUSEX ms_phys{};
-            ms_phys.dwLength = sizeof(ms_phys);
-            if (GlobalMemoryStatusEx(&ms_phys) && single_blk_bytes > 0) {
-                const size_t os_reserve =
-                    static_cast<size_t>(PinnedRingStreamer::kMaxSlots) * single_blk_bytes +
-                    2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB headroom for OS + working set
-                const size_t cache_budget =
-                    (ms_phys.ullAvailPhys > os_reserve) ? (static_cast<size_t>(ms_phys.ullAvailPhys) - os_reserve) : 0ULL;
-                const int fit_hot = static_cast<int>(cache_budget / single_blk_bytes);
-                if (fit_hot < S) {
-                    HANDLE h = CreateFileA(
-                        safetensors_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                        OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
-                    if (h != INVALID_HANDLE_VALUE) {
-                        constexpr size_t kDirectBufBytes = 16ULL * 1024ULL * 1024ULL;
-                        void* buf = VirtualAlloc(nullptr, kDirectBufBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-                        if (buf) {
-                            direct_file_handle_ = static_cast<void*>(h);
-                            direct_io_buf_ = static_cast<uint8_t*>(buf);
-                            num_pagecache_blocks_ = std::max(0, fit_hot);
-                            std::printf("  [PinnedRing] OS Page-Cache Guard: %d/%d streamed blocks hot in mmap, "
-                                        "%d tail blocks unbuffered (FILE_FLAG_NO_BUFFERING)\n",
-                                        num_pagecache_blocks_, S, S - num_pagecache_blocks_);
-                        } else {
-                            CloseHandle(h);
-                        }
+        // Prevent OS page-cache LRU thrashing when streamed blocks exceed available physical RAM:
+        // keep the front K blocks hot in mmap page cache and read overflow tail blocks with
+        // FILE_FLAG_NO_BUFFERING so they never evict the hot front blocks.
+        MEMORYSTATUSEX ms_phys{};
+        ms_phys.dwLength = sizeof(ms_phys);
+        if (GlobalMemoryStatusEx(&ms_phys) && single_blk_bytes > 0) {
+            const size_t os_reserve =
+                static_cast<size_t>(PinnedRingStreamer::kMaxSlots) * single_blk_bytes +
+                2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB headroom for OS + working set
+            const size_t cache_budget =
+                (ms_phys.ullAvailPhys > os_reserve) ? (static_cast<size_t>(ms_phys.ullAvailPhys) - os_reserve) : 0ULL;
+            const int fit_hot = static_cast<int>(cache_budget / single_blk_bytes);
+            if (fit_hot < S) {
+                HANDLE h = CreateFileA(
+                    safetensors_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                    OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    constexpr size_t kDirectBufBytes = 16ULL * 1024ULL * 1024ULL;
+                    void* buf = VirtualAlloc(nullptr, kDirectBufBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    if (buf) {
+                        direct_file_handle_ = static_cast<void*>(h);
+                        direct_io_buf_ = static_cast<uint8_t*>(buf);
+                        num_pagecache_blocks_ = std::max(0, fit_hot);
+                        std::printf("  [PinnedRing] OS Page-Cache Guard: %d/%d streamed blocks hot in mmap, "
+                                    "%d tail blocks unbuffered (FILE_FLAG_NO_BUFFERING)\n",
+                                    num_pagecache_blocks_, S, S - num_pagecache_blocks_);
+                    } else {
+                        CloseHandle(h);
                     }
                 }
             }
-#endif
-            auto pack_cb = [this](int blk_idx, uint8_t* dst) {
-                this->pack_block_from_mmap(blk_idx, dst);
-            };
-            if (!pinned_ring_.init(single_blk_bytes, std::move(pack_cb), err_out)) {
-                unload();
-                return false;
-            }
-        } else {
-            if (!pinned_stream_blocks_.allocate(static_cast<size_t>(S) * single_blk_bytes, err_out)) {
-                unload();
-                return false;
-            }
         }
+#endif
     }
 
     uint8_t* d_sf_staging = nullptr;
