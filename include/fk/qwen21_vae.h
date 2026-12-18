@@ -11,8 +11,8 @@ namespace fk {
 
 struct Qwen21VaeDecodeConfig {
     bool enable_tiling = true;
-    int tile_size = 32;     // Latent tile size (32 -> 512 px RGBA)
-    int tile_overlap = 4;   // Latent overlap (4 -> 64 px RGBA)
+    int tile_size = 64;     // Latent tile size (64 -> 1024 px untiled; >1024 px tiles seamlessly)
+    int tile_overlap = 8;   // Latent overlap (8 -> 128 px RGBA)
     bool apply_denorm = true;
 };
 

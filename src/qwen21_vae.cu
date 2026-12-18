@@ -904,23 +904,32 @@ bool Qwen21VaeDecoder::decode_to_rgba_u8(
                 return false;
             }
 
-            // Feathered blend into output image
+            // Feathered blend using exact neighbor overlap widths (handles clamped final tiles cleanly)
             const int py0 = y0 * kSpatialScale;
             const int px0 = x0 * kSpatialScale;
-            const int ov_px = overlap * kSpatialScale;
-            const bool feather_top = (ty_i > 0 && ov_px > 0);
-            const bool feather_bot = (ty_i + 1 < ys.size() && ov_px > 0);
-            const bool feather_left = (tx_i > 0 && ov_px > 0);
-            const bool feather_right = (tx_i + 1 < xs.size() && ov_px > 0);
+            const int ov_top   = (ty_i > 0) ? ((ys[ty_i - 1] + tile_h) - y0) * kSpatialScale : 0;
+            const int ov_bot   = (ty_i + 1 < ys.size()) ? ((y0 + tile_h) - ys[ty_i + 1]) * kSpatialScale : 0;
+            const int ov_left  = (tx_i > 0) ? ((xs[tx_i - 1] + tile_w) - x0) * kSpatialScale : 0;
+            const int ov_right = (tx_i + 1 < xs.size()) ? ((x0 + tile_w) - xs[tx_i + 1]) * kSpatialScale : 0;
+            // Margin to suppress 3x3 conv zero-padding artifacts on interior tile borders
+            const int pad_margin = kSpatialScale;
+            auto ramp = [&](int dist, int ov) -> float {
+                if (ov <= 0 || dist >= ov) return 1.0f;
+                const int eff_dist = dist - pad_margin;
+                const int eff_ov = std::max(1, ov - 2 * pad_margin);
+                if (eff_dist <= 0) return 1e-4f;
+                if (eff_dist >= eff_ov) return 1.0f;
+                return static_cast<float>(eff_dist) / static_cast<float>(eff_ov);
+            };
 
             for (int r = 0; r < cur_h; ++r) {
                 float wy = 1.0f;
-                if (feather_top && r < ov_px) wy = std::min(wy, (r + 0.5f) / ov_px);
-                if (feather_bot && r >= cur_h - ov_px) wy = std::min(wy, (cur_h - r - 0.5f) / ov_px);
+                if (ov_top > 0) wy = std::min(wy, ramp(r, ov_top));
+                if (ov_bot > 0) wy = std::min(wy, ramp(cur_h - 1 - r, ov_bot));
                 for (int c = 0; c < cur_w; ++c) {
                     float wx = 1.0f;
-                    if (feather_left && c < ov_px) wx = std::min(wx, (c + 0.5f) / ov_px);
-                    if (feather_right && c >= cur_w - ov_px) wx = std::min(wx, (cur_w - c - 0.5f) / ov_px);
+                    if (ov_left > 0) wx = std::min(wx, ramp(c, ov_left));
+                    if (ov_right > 0) wx = std::min(wx, ramp(cur_w - 1 - c, ov_right));
                     const float w = wy * wx;
                     const size_t dst_pix = static_cast<size_t>(py0 + r) * w_img + (px0 + c);
                     const size_t src_pix = static_cast<size_t>(r) * cur_w + c;
