@@ -42,6 +42,9 @@ public:
     static constexpr int32_t kEndOfTextId = 151643;
     static constexpr int32_t kImStartId = 151644;
     static constexpr int32_t kImEndId = 151645;
+    static constexpr int32_t kVisionStartId = 151652;
+    static constexpr int32_t kVisionEndId = 151653;
+    static constexpr int32_t kImagePadId = 151655;
 
     Qwen3Tokenizer() = default;
 
@@ -70,6 +73,15 @@ public:
         std::string_view user_prompt,
         int* drop_prefix_out = nullptr,
         int max_output_tokens = 1024) const;
+
+    // Encode a prompt with N reference images for Qwen-Image-2.1 I2I editing.
+    // `image_token_counts[k]` is the number of merged vision tokens (merged_h * merged_w) for image k.
+    // Sets *drop_prefix_out and *post_drop_img_mask_out (bool mask over [drop_prefix..L), true at <|image_pad|>).
+    std::vector<int32_t> encode_qwen21_i2i_prompt(
+        std::string_view user_prompt,
+        const std::vector<int>& image_token_counts,
+        int* drop_prefix_out = nullptr,
+        std::vector<uint8_t>* post_drop_img_mask_out = nullptr) const;
 
     // Decode token IDs back to UTF-8 text.
     std::string decode(const std::vector<int32_t>& token_ids, bool skip_special_tokens = false) const;

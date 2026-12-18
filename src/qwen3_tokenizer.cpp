@@ -1097,6 +1097,48 @@ std::vector<int32_t> Qwen3Tokenizer::encode_qwen21_t2i_prompt(
     return result;
 }
 
+std::vector<int32_t> Qwen3Tokenizer::encode_qwen21_i2i_prompt(
+    std::string_view user_prompt,
+    const std::vector<int>& image_token_counts,
+    int* drop_prefix_out,
+    std::vector<uint8_t>* post_drop_img_mask_out) const {
+    std::string_view effective = user_prompt.empty() ? std::string_view(" ") : user_prompt;
+    const std::vector<int32_t> sys_ids = encode(kQwen21SystemBlock);
+    const int drop_prefix = static_cast<int>(sys_ids.size());
+    if (drop_prefix_out) *drop_prefix_out = drop_prefix;
+
+    // Build exact QwenImage21Pipeline TI2I template:
+    //   <|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n
+    //   <|im_start|>user\n<image1><|vision_start|><|image_pad|>...<|vision_end|> ... {prompt}<|im_end|>\n
+    //   <|im_start|>assistant\n
+    std::vector<int32_t> tokens = encode(kQwen21PromptPrefix);
+    for (size_t i = 0; i < image_token_counts.size(); ++i) {
+        std::string tag = (i == 0 ? "<image1>" : (" <image" + std::to_string(i + 1) + ">"));
+        auto tag_ids = encode(tag);
+        tokens.insert(tokens.end(), tag_ids.begin(), tag_ids.end());
+        tokens.push_back(kVisionStartId);
+        for (int p = 0; p < image_token_counts[i]; ++p) {
+            tokens.push_back(kImagePadId);
+        }
+        tokens.push_back(kVisionEndId);
+    }
+    auto user_ids = encode(effective);
+    auto suffix_ids = encode(kQwen21PromptSuffix);
+    tokens.insert(tokens.end(), user_ids.begin(), user_ids.end());
+    tokens.insert(tokens.end(), suffix_ids.begin(), suffix_ids.end());
+
+    if (post_drop_img_mask_out) {
+        const size_t n_out = (tokens.size() > static_cast<size_t>(drop_prefix))
+                                 ? (tokens.size() - static_cast<size_t>(drop_prefix))
+                                 : 0;
+        post_drop_img_mask_out->resize(n_out);
+        for (size_t i = 0; i < n_out; ++i) {
+            (*post_drop_img_mask_out)[i] = (tokens[static_cast<size_t>(drop_prefix) + i] == kImagePadId) ? 1 : 0;
+        }
+    }
+    return tokens;
+}
+
 std::string Qwen3Tokenizer::decode(const std::vector<int32_t>& token_ids, bool skip_special_tokens) const {
     std::string out;
     for (int32_t id : token_ids) {

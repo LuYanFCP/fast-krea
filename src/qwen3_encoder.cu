@@ -957,4 +957,251 @@ bool Qwen3TextEncoder::encode_tokens(
     return true;
 }
 
+namespace {
+
+__global__ void qwen3_add_deepstack_bf16_kernel(
+    __nv_bfloat16* __restrict__ h,
+    const __nv_bfloat16* __restrict__ ds_vis,
+    const int32_t* __restrict__ vis_indices,
+    int num_vis_tokens,
+    int hidden_size) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(num_vis_tokens) * hidden_size;
+    if (idx >= total) return;
+    const int vi = static_cast<int>(idx / hidden_size);
+    const int d = static_cast<int>(idx % hidden_size);
+    const int tok_pos = vis_indices[vi];
+    const size_t h_off = static_cast<size_t>(tok_pos) * hidden_size + d;
+    h[h_off] = __float2bfloat16(__bfloat162float(h[h_off]) + __bfloat162float(ds_vis[idx]));
+}
+
+} // namespace
+
+bool Qwen3TextEncoder::encode_tokens_multimodal(
+    const std::vector<int32_t>& token_ids,
+    const std::vector<Qwen3VisionOutput>& vision_outputs,
+    void* d_out_bf16,
+    int drop_prefix,
+    cudaStream_t stream,
+    TextEncodeResult* result_out,
+    std::string* err_out) {
+    if (vision_outputs.empty()) {
+        return encode_tokens(token_ids, d_out_bf16, drop_prefix, stream, result_out, err_out);
+    }
+    if (!loaded_) {
+        if (err_out) *err_out = "Qwen3TextEncoder is not loaded";
+        return false;
+    }
+    const int L = static_cast<int>(token_ids.size());
+    if (drop_prefix < 0 || L <= drop_prefix) {
+        if (err_out) *err_out = "Invalid drop_prefix for encode_tokens_multimodal";
+        return false;
+    }
+    const int L_out = L - drop_prefix;
+    if (!allocate_workspace(L, err_out)) return false;
+
+    cublasHandle_t handle = static_cast<cublasHandle_t>(cublas_handle_);
+    if (!check_cublas(cublasSetStream(handle, stream), "cublasSetStream", err_out)) return false;
+
+    cudaEvent_t ev_start = nullptr, ev_end = nullptr;
+    if (result_out) {
+        cudaEventCreate(&ev_start);
+        cudaEventCreate(&ev_end);
+        cudaEventRecord(ev_start, stream);
+    }
+
+    // 1. Gather token embeddings + substitute vision pooler_bf16 at <|image_pad|> (151655) positions
+    //    AND build 3D Interleaved MRoPE (t, h, w) coordinates + DeepStack index table!
+    constexpr int32_t kImgPad = 151655;
+    const size_t embed_elems = static_cast<size_t>(L) * cfg_.hidden_size;
+    host_embed_stage_.resize(embed_elems);
+
+    std::vector<int32_t> vis_indices;
+    std::vector<uint16_t> ds_host[3];
+    std::vector<int32_t> pos_t(L), pos_h(L), pos_w(L);
+
+    size_t cur_img = 0;
+    int cur_img_tok = 0;
+    int cur_img_base_pos = 0;
+    int mrope_cursor = 0;
+
+    for (int t = 0; t < L; ++t) {
+        const int32_t tok_id = token_ids[static_cast<size_t>(t)];
+        uint16_t* dst_row = host_embed_stage_.data() + static_cast<size_t>(t) * cfg_.hidden_size;
+
+        if (tok_id == kImgPad) {
+            if (cur_img >= vision_outputs.size()) {
+                if (err_out) *err_out = "More <|image_pad|> tokens than provided vision_outputs";
+                return false;
+            }
+            const auto& vo = vision_outputs[cur_img];
+            if (cur_img_tok == 0) {
+                cur_img_base_pos = mrope_cursor;
+            }
+            const uint16_t* vis_row = vo.pooler_bf16.data() + static_cast<size_t>(cur_img_tok) * cfg_.hidden_size;
+            memcpy(dst_row, vis_row, static_cast<size_t>(cfg_.hidden_size) * sizeof(uint16_t));
+
+            vis_indices.push_back(t);
+            for (int k = 0; k < 3; ++k) {
+                const uint16_t* ds_row = vo.deepstack_bf16[k].data() + static_cast<size_t>(cur_img_tok) * cfg_.hidden_size;
+                ds_host[k].insert(ds_host[k].end(), ds_row, ds_row + cfg_.hidden_size);
+            }
+
+            const int r = cur_img_tok / vo.merged_w;
+            const int c = cur_img_tok % vo.merged_w;
+            pos_t[t] = cur_img_base_pos;
+            pos_h[t] = cur_img_base_pos + r;
+            pos_w[t] = cur_img_base_pos + c;
+
+            ++cur_img_tok;
+            if (cur_img_tok == vo.num_merged_tokens) {
+                mrope_cursor = cur_img_base_pos + std::max(vo.merged_h, vo.merged_w);
+                ++cur_img;
+                cur_img_tok = 0;
+            }
+        } else {
+            const uint16_t* src_row = embed_tokens_host_ + static_cast<size_t>(tok_id) * cfg_.hidden_size;
+            memcpy(dst_row, src_row, static_cast<size_t>(cfg_.hidden_size) * sizeof(uint16_t));
+            pos_t[t] = mrope_cursor;
+            pos_h[t] = mrope_cursor;
+            pos_w[t] = mrope_cursor;
+            ++mrope_cursor;
+        }
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(d_h_, host_embed_stage_.data(),
+                                    embed_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream),
+                    "encode_tokens_multimodal upload embeddings", err_out)) {
+        return false;
+    }
+
+    // 2. Build 3D Interleaved MRoPE cos/sin table [L, 64] FP32 (mrope_section=[24, 20, 20])
+    const int half_dim = cfg_.head_dim / 2; // 64
+    std::vector<double> inv_freq(half_dim);
+    for (int i = 0; i < half_dim; ++i) {
+        inv_freq[i] = 1.0 / std::pow(cfg_.rope_theta, (2.0 * i) / cfg_.head_dim);
+    }
+    std::vector<float> h_cos(static_cast<size_t>(L) * half_dim);
+    std::vector<float> h_sin(static_cast<size_t>(L) * half_dim);
+    for (int t = 0; t < L; ++t) {
+        float* cr = h_cos.data() + static_cast<size_t>(t) * half_dim;
+        float* sr = h_sin.data() + static_cast<size_t>(t) * half_dim;
+        for (int i = 0; i < half_dim; ++i) {
+            int p = pos_t[t];
+            if (i < 60 && (i % 3) == 1) p = pos_h[t];
+            else if (i < 60 && (i % 3) == 2) p = pos_w[t];
+            const double ang = static_cast<double>(p) * inv_freq[i];
+            cr[i] = static_cast<float>(std::cos(ang));
+            sr[i] = static_cast<float>(std::sin(ang));
+        }
+    }
+    cudaMemcpyAsync(d_rope_cos_, h_cos.data(), h_cos.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_rope_sin_, h_sin.data(), h_sin.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
+    rope_cached_seq_len_ = 0; // Invalidate 1D RoPE cache since we overwrote with 3D MRoPE
+
+    // Upload DeepStack visual features & indices
+    const int num_vis = static_cast<int>(vis_indices.size());
+    int32_t* d_vis_idx = nullptr;
+    __nv_bfloat16* d_ds[3] = {nullptr, nullptr, nullptr};
+    auto free_ds = [&]() {
+        if (d_vis_idx) cudaFree(d_vis_idx);
+        for (int k = 0; k < 3; ++k) if (d_ds[k]) cudaFree(d_ds[k]);
+    };
+    if (num_vis > 0) {
+        cudaMalloc(&d_vis_idx, static_cast<size_t>(num_vis) * sizeof(int32_t));
+        cudaMemcpyAsync(d_vis_idx, vis_indices.data(), static_cast<size_t>(num_vis) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        for (int k = 0; k < 3; ++k) {
+            const size_t nb = ds_host[k].size() * sizeof(uint16_t);
+            cudaMalloc(&d_ds[k], nb);
+            cudaMemcpyAsync(d_ds[k], ds_host[k].data(), nb, cudaMemcpyHostToDevice, stream);
+        }
+    }
+
+    // 3. Execute 36 transformer layers with DeepStack injection after layers 0, 1, 2
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
+    const size_t swiglu_pairs = (static_cast<size_t>(L) * cfg_.intermediate_size) / 2;
+    const int swiglu_blocks = static_cast<int>((swiglu_pairs + 255) / 256);
+
+    for (int layer_idx = 0; layer_idx < cfg_.num_layers_run; ++layer_idx) {
+        const LayerWeights& lw = layers_[layer_idx];
+
+        rms_norm_bf16_kernel<<<L, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(d_h_),
+            static_cast<const __nv_bfloat16*>(lw.d_input_layernorm),
+            static_cast<__nv_bfloat16*>(d_xnorm_),
+            cfg_.hidden_size, cfg_.rms_norm_eps);
+
+        if (!run_fp8_linear(lw.q_proj, d_xnorm_, d_q_, L, 0.0f, stream, err_out) ||
+            !run_fp8_linear(lw.k_proj, d_xnorm_, d_k_, L, 0.0f, stream, err_out) ||
+            !run_fp8_linear(lw.v_proj, d_xnorm_, d_v_, L, 0.0f, stream, err_out)) {
+            free_ds(); return false;
+        }
+
+        qk_norm_and_neox_rope_128_kernel<<<dim3(L, cfg_.num_q_heads), 32, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(d_q_), static_cast<const __nv_bfloat16*>(lw.d_q_norm),
+            d_rope_cos_, d_rope_sin_, cfg_.num_q_heads, cfg_.rms_norm_eps);
+        qk_norm_and_neox_rope_128_kernel<<<dim3(L, cfg_.num_kv_heads), 32, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(d_k_), static_cast<const __nv_bfloat16*>(lw.d_k_norm),
+            d_rope_cos_, d_rope_sin_, cfg_.num_kv_heads, cfg_.rms_norm_eps);
+
+        causal_gqa_attention_128_kernel<<<dim3(L, cfg_.num_kv_heads), 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(d_q_),
+            static_cast<const __nv_bfloat16*>(d_k_),
+            static_cast<const __nv_bfloat16*>(d_v_),
+            static_cast<__nv_bfloat16*>(d_attn_ctx_),
+            cfg_.num_q_heads, cfg_.num_kv_heads, attn_scale);
+
+        if (!run_fp8_linear(lw.o_proj, d_attn_ctx_, d_h_, L, 1.0f, stream, err_out)) {
+            free_ds(); return false;
+        }
+
+        rms_norm_bf16_kernel<<<L, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(d_h_),
+            static_cast<const __nv_bfloat16*>(lw.d_post_attention_layernorm),
+            static_cast<__nv_bfloat16*>(d_xnorm_),
+            cfg_.hidden_size, cfg_.rms_norm_eps);
+
+        if (!run_fp8_linear(lw.gate_proj, d_xnorm_, d_gate_, L, 0.0f, stream, err_out) ||
+            !run_fp8_linear(lw.up_proj,   d_xnorm_, d_up_,   L, 0.0f, stream, err_out)) {
+            free_ds(); return false;
+        }
+
+        swiglu_inplace_bf16_kernel<<<swiglu_blocks, 256, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(d_gate_), static_cast<const __nv_bfloat16*>(d_up_), swiglu_pairs);
+
+        if (!run_fp8_linear(lw.down_proj, d_gate_, d_h_, L, 1.0f, stream, err_out)) {
+            free_ds(); return false;
+        }
+
+        if (num_vis > 0 && layer_idx < 3) {
+            const size_t ds_total = static_cast<size_t>(num_vis) * cfg_.hidden_size;
+            qwen3_add_deepstack_bf16_kernel<<<static_cast<int>((ds_total + 255ULL) / 256ULL), 256, 0, stream>>>(
+                static_cast<__nv_bfloat16*>(d_h_), d_ds[layer_idx], d_vis_idx, num_vis, cfg_.hidden_size);
+        }
+    }
+
+    const __nv_bfloat16* src = static_cast<const __nv_bfloat16*>(d_h_) + static_cast<size_t>(drop_prefix) * cfg_.hidden_size;
+    const size_t copy_bytes = static_cast<size_t>(L_out) * cfg_.hidden_size * sizeof(uint16_t);
+    cudaMemcpyAsync(d_out_bf16, src, copy_bytes, cudaMemcpyDeviceToDevice, stream);
+
+    if (result_out) {
+        cudaEventRecord(ev_end, stream);
+        cudaEventSynchronize(ev_end);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, ev_start, ev_end);
+        cudaEventDestroy(ev_start);
+        cudaEventDestroy(ev_end);
+        result_out->num_input_tokens = L;
+        result_out->num_output_tokens = L_out;
+        result_out->num_tapped_layers = 1;
+        result_out->hidden_size = cfg_.hidden_size;
+        result_out->prefill_ms = ms;
+    } else {
+        cudaStreamSynchronize(stream);
+    }
+
+    free_ds();
+    return true;
+}
+
 } // namespace fk

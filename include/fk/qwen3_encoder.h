@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fk/qwen3_vision.h"
 #include "fk/safetensors.h"
 
 #include <cuda_runtime.h>
@@ -97,6 +98,18 @@ public:
         const std::vector<int32_t>& token_ids,
         void* d_out_bf16,
         int drop_prefix = Qwen3TextConfig::kDefaultPrefixDrop,
+        cudaStream_t stream = nullptr,
+        TextEncodeResult* result_out = nullptr,
+        std::string* err_out = nullptr);
+
+    // Multimodal causal prefill for Qwen3-VL-8B (Qwen-Image-2.1 I2I):
+    // Replaces <|image_pad|> tokens with vision_outputs[k].pooler_bf16, applies 3D Interleaved MRoPE,
+    // and injects DeepStack visual features after decoder layers 0, 1, 2.
+    bool encode_tokens_multimodal(
+        const std::vector<int32_t>& token_ids,
+        const std::vector<Qwen3VisionOutput>& vision_outputs,
+        void* d_out_bf16,
+        int drop_prefix,
         cudaStream_t stream = nullptr,
         TextEncodeResult* result_out = nullptr,
         std::string* err_out = nullptr);

@@ -77,6 +77,7 @@ add_library(fast_krea_core STATIC
     src/qwen21_dit_cuda.cu
     src/qwen3_tokenizer.cpp
     src/qwen3_encoder.cu
+    src/qwen3_vision.cu
     src/qwen_vae.cu
     src/qwen21_vae.cu
     src/image_io.cpp
@@ -126,6 +127,7 @@ set(FK_TESTS
     test_dit_e2e
     test_qwen21_dit
     test_qwen21_encoder
+    test_qwen21_vision
     test_qwen21_vae
     test_vae
     test_encoder
