@@ -13,6 +13,7 @@ This directory documents the core engineering architecture and inference optimiz
 | [**`bf16_weight_fusion.md`**](bf16_weight_fusion.md) | Zero-VRAM BF16 GEMM fusion (`QKV+Gate` & `Gate+Up`) | Fuses 6 input projections per block into 2 large GEMMs (`4-in-1` + `2-in-1`) using contiguous `BlockBlobLayout`, `VramArena` dead-region reuse, and 128-bit `uint4` kernels (**-67%** input `d_h` GDDR7 traffic, 0 extra VRAM, bit-exact). |
 | [**`prompt_embedding_cache.md`**](prompt_embedding_cache.md) | Two-tier Qwen3-VL prompt embedding cache | Caches `[L_out, 12, 2560]` BF16 tapped hiddens in RAM + temp disk (`.fkpc`), cutting repeated-prompt `Staged` TE latency from **`12,960 ms -> 1.1 ms`** (bit-exact). |
 | [**`lora_side_branch.md`**](lora_side_branch.md) | Runtime BF16 LoRA side-branch (`--lora-mode side`) | Keeps quantized NVFP4/FP8 weights bit-exact (**0 quantization loss** vs ~13% survival on NVFP4 merge), eliminates ~20.7 s load-time merge on streamed BF16 blocks, and supports per-request `lora_scale`. |
+| [**`qwen_image_21.md`**](qwen_image_21.md) | Qwen-Image-2.1-Turbo native CUDA T2I (`--model qwen21`) | Full zero-Python pipeline for Qwen-Image-2.1-Turbo (Qwen3-VL-8B BF16 + 7B Block-Causal DiT with Prefix KV Cache + 64-ch 16× RGBA Tiled VAE): **6.84 s** 8-step 1024×1024 denoise (`646 ms`/decode step) & **1.03 s** VAE decode on RTX 5080 16 GB. |
 
 ---
 

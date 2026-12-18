@@ -1,0 +1,73 @@
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace fk {
+
+struct Qwen21VaeDecodeConfig {
+    bool enable_tiling = true;
+    int tile_size = 32;     // Latent tile size (32 -> 512 px RGBA)
+    int tile_overlap = 4;   // Latent overlap (4 -> 64 px RGBA)
+    bool apply_denorm = true;
+};
+
+struct Qwen21VaeDecodeStats {
+    double total_ms = 0.0;
+    int num_tiles_y = 1;
+    int num_tiles_x = 1;
+    size_t weight_vram_bytes = 0;
+};
+
+// Standalone C++/CUDA Tiled 2D VAE Decoder for AutoencoderKLQwenImage21:
+// - 64 latent channels (z_dim=64), 16x spatial compression, 4-channel RGBA output
+// - decoder_base_dim=144, dim_mult=[1,2,4,8,8], is_residual=true (QwenImage21DupUp3D shortcuts)
+// - All 134 decoder weights loaded in BF16 (~380 MiB VRAM), tiled decode uses < 1 GiB VRAM.
+class Qwen21VaeDecoder {
+public:
+    static constexpr int kLatentChannels = 64;
+    static constexpr int kSpatialScale = 16;
+    static constexpr int kOutChannels = 4; // RGBA
+
+    Qwen21VaeDecoder();
+    ~Qwen21VaeDecoder();
+
+    Qwen21VaeDecoder(const Qwen21VaeDecoder&) = delete;
+    Qwen21VaeDecoder& operator=(const Qwen21VaeDecoder&) = delete;
+
+    bool load(const std::string& safetensors_path, std::string* err_out = nullptr);
+    void unload() noexcept;
+
+    bool is_loaded() const noexcept;
+    size_t weight_vram_bytes() const noexcept;
+
+    // Decode host NCHW FP32 latent [64, h_lat, w_lat] -> host NHWC uint8 RGBA [h_img * w_img * 4].
+    bool decode_to_rgba_u8(
+        const float* h_latent_nchw,
+        int h_lat,
+        int w_lat,
+        std::vector<uint8_t>& rgba_u8_out,
+        const Qwen21VaeDecodeConfig& cfg = {},
+        Qwen21VaeDecodeStats* stats_out = nullptr,
+        std::string* err_out = nullptr);
+
+    // Decode host NCHW FP32 latent [64, h_lat, w_lat] and write directly to an RGBA PNG file.
+    bool decode_to_png(
+        const float* h_latent_nchw,
+        int h_lat,
+        int w_lat,
+        const std::string& png_path,
+        const Qwen21VaeDecodeConfig& cfg = {},
+        Qwen21VaeDecodeStats* stats_out = nullptr,
+        std::string* err_out = nullptr);
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+} // namespace fk
