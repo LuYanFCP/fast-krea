@@ -110,6 +110,43 @@ def load_image_tensor(path: str):
     return torch.from_numpy(array.copy()).unsqueeze(0)
 
 
+def save_image_tensor(image_tensor: Any, path: str) -> str:
+    """ComfyUI IMAGE tensor [B, H, W, C] float32 in [0, 1] -> PNG file on disk."""
+    import numpy as np
+    from PIL import Image
+
+    arr = image_tensor
+    if hasattr(arr, "detach"):
+        arr = arr.detach().cpu().numpy()
+    arr = np.asarray(arr)
+    if arr.ndim == 4:
+        arr = arr[0]
+    arr = np.clip(arr * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+    if arr.ndim == 3 and arr.shape[2] == 4:
+        img = Image.fromarray(arr, mode="RGBA")
+    else:
+        img = Image.fromarray(arr[:, :, :3], mode="RGB")
+    img.save(path, format="PNG")
+    return path
+
+
+def default_qwen21_dir() -> str:
+    return "qwen_image_2.1_turbo"
+
+
+def resolve_qwen21_dir(name: str) -> str:
+    """Resolve a relative or absolute Qwen-Image-2.1 directory against ComfyUI's models/ then plugin models/."""
+    raw = str(name or "").strip() or default_qwen21_dir()
+    p = Path(raw)
+    if p.is_absolute():
+        return str(p.resolve())
+    for base in (Path(default_model_dir()), Path(default_model_dir()) / "diffusion_models", plugin_model_dir()):
+        cand = base / p
+        if cand.is_dir():
+            return str(cand.resolve())
+    return str((Path(default_model_dir()) / p).resolve())
+
+
 def engine_from_input(engine: Any) -> Dict[str, Any]:
     if not isinstance(engine, dict) or "launch" not in engine:
         raise FastKreaError("the 'engine' input must come from a Fast Krea 2 Model Loader node")
@@ -134,6 +171,7 @@ class FastKreaModelLoader:
                 "residency": (["auto", "resident", "staged"], {"default": "auto"}),
                 "lora_mode": (["side", "merge"], {"default": "side"}),
                 "max_resident_blocks": ("INT", {"default": -1, "min": -1, "max": 28, "step": 1}),
+                "prompt_cache": ("BOOLEAN", {"default": True}),
                 "executable": ("STRING", {"default": "", "multiline": False}),
             },
             "optional": {
@@ -147,7 +185,7 @@ class FastKreaModelLoader:
     CATEGORY = CATEGORY
 
     def load(self, model_dir, dit, text_encoder, tokenizer_dir, vae, residency,
-             max_resident_blocks, executable, lora_mode="side", loras=None):
+             max_resident_blocks, executable, lora_mode="side", prompt_cache=True, loras=None):
         model_dir = str(model_dir).strip() or default_model_dir()
         if not Path(model_dir).is_dir():
             raise FastKreaError(f"model_dir does not exist: {model_dir}")
@@ -162,6 +200,7 @@ class FastKreaModelLoader:
             residency=residency,
             max_resident_blocks=int(max_resident_blocks),
             lora_mode=str(lora_mode),
+            prompt_cache=bool(prompt_cache),
         )
 
         if launch.tokenizer_dir and not (Path(launch.tokenizer_dir) / "vocab.json").is_file():
@@ -263,6 +302,8 @@ class FastKreaSampler:
             },
             "optional": {
                 "negative_prompt": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": True}),
+                "lora_scale": ("FLOAT", {"default": 1.0, "min": -2.0, "max": 2.0, "step": 0.05}),
+                "unload_after": ("BOOLEAN", {"default": False}),
             },
         }
 
@@ -272,7 +313,7 @@ class FastKreaSampler:
     CATEGORY = CATEGORY
 
     def generate(self, engine, prompt, width, height, steps, seed, cfg, mu, fp4_mode,
-                 attention, cuda_graph, tiled_vae, negative_prompt=""):
+                 attention, cuda_graph, tiled_vae, negative_prompt="", lora_scale=1.0, unload_after=False):
         engine = engine_from_input(engine)
         if not str(prompt).strip():
             raise FastKreaError("prompt is empty")
@@ -296,6 +337,7 @@ class FastKreaSampler:
             "fp8_attn": attention == "fp8",
             "cuda_graph": bool(cuda_graph),
             "tiled_vae": {"auto": -1, "on": 1, "off": 0}[tiled_vae],
+            "lora_scale": float(lora_scale),
         }
 
         t0 = time.time()
@@ -307,6 +349,9 @@ class FastKreaSampler:
             f"(engine total {timings.get('total', 0.0) / 1000.0:.2f}s, mode={reply.get('mode', 'serve')})"
         )
 
+        if unload_after:
+            ENGINE.shutdown()
+
         if not os.path.isfile(out_path):
             raise FastKreaError(f"engine did not produce an image at {out_path}")
         image = load_image_tensor(out_path)
@@ -317,11 +362,139 @@ class FastKreaSampler:
         }
 
 
+class FastQwen21Sampler:
+    """Qwen-Image-2.1-Turbo 8-step T2I & multi-reference I2I editing node (native BF16 CUDA)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": True}),
+                "qwen21_dir": ("STRING", {"default": default_qwen21_dir(), "multiline": False}),
+                "width": ("INT", {"default": 1024, "min": 256, "max": 2048, "step": 16}),
+                "height": ("INT", {"default": 1024, "min": 256, "max": 2048, "step": 16}),
+                "seed": ("INT", {"default": 42, "min": 0, "max": 0xFFFFFFFFFFFF, "control_after_generate": True}),
+                "max_resident_blocks": ("INT", {"default": -1, "min": -1, "max": 32, "step": 1}),
+                "tiled_vae": (["auto", "on", "off"], {"default": "auto"}),
+                "prompt_cache": ("BOOLEAN", {"default": True}),
+                "executable": ("STRING", {"default": "", "multiline": False}),
+            },
+            "optional": {
+                "ref_image_1": ("IMAGE",),
+                "ref_image_2": ("IMAGE",),
+                "ref_image_3": ("IMAGE",),
+                "ref_image_4": ("IMAGE",),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("image",)
+    FUNCTION = "generate"
+    CATEGORY = CATEGORY
+
+    def generate(
+        self,
+        prompt,
+        qwen21_dir,
+        width,
+        height,
+        seed,
+        max_resident_blocks,
+        tiled_vae,
+        prompt_cache,
+        executable,
+        ref_image_1=None,
+        ref_image_2=None,
+        ref_image_3=None,
+        ref_image_4=None,
+    ):
+        if not str(prompt).strip():
+            raise FastKreaError("prompt is empty")
+
+        qdir = resolve_qwen21_dir(qwen21_dir)
+        if not Path(qdir).is_dir():
+            raise FastKreaError(
+                f"qwen21_dir not found: '{qwen21_dir}' "
+                f"(checked {Path(default_model_dir()) / qwen21_dir} and {plugin_model_dir() / qwen21_dir})"
+            )
+
+        out_dir = temp_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        run_tag = uuid.uuid4().hex[:12]
+        filename = f"fast_qwen21_{run_tag}.png"
+        out_path = str(out_dir / filename)
+
+        ref_paths: List[str] = []
+        try:
+            for idx, ref_img in enumerate((ref_image_1, ref_image_2, ref_image_3, ref_image_4), start=1):
+                if ref_img is not None:
+                    ref_path = str(out_dir / f"fast_qwen21_ref{idx}_{run_tag}.png")
+                    save_image_tensor(ref_img, ref_path)
+                    ref_paths.append(ref_path)
+
+            t0 = time.time()
+            reply = ENGINE.generate_qwen21(
+                prompt=str(prompt),
+                out_path=out_path,
+                width=int(width),
+                height=int(height),
+                seed=int(seed),
+                qwen21_dir=str(Path(qdir).resolve()),
+                ref_images=ref_paths,
+                max_resident_blocks=int(max_resident_blocks),
+                tiled_vae={"auto": -1, "on": 1, "off": 0}[tiled_vae],
+                prompt_cache=bool(prompt_cache),
+                exe_hint=str(executable).strip(),
+            )
+            elapsed = time.time() - t0
+            log(
+                f"Qwen-Image-2.1 ({reply.get('mode', 'qwen21')}) generated "
+                f"{width}x{height} in {elapsed:.2f}s (refs={len(ref_paths)})"
+            )
+        finally:
+            for p in ref_paths:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+        if not os.path.isfile(out_path):
+            raise FastKreaError(f"Qwen-Image-2.1 did not produce an image at {out_path}")
+        image = load_image_tensor(out_path)
+        return {
+            "ui": {"images": [{"filename": filename, "subfolder": "", "type": "temp"}]},
+            "result": (image,),
+        }
+
+
+class FastKreaUnload:
+    """Stops the resident fast-krea engine to immediately release all native CUDA VRAM."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("image",)
+    FUNCTION = "unload"
+    CATEGORY = CATEGORY
+
+    def unload(self, image):
+        ENGINE.shutdown()
+        return (image,)
+
+
 NODE_CLASS_MAPPINGS = {
     "FastKreaModelLoader": FastKreaModelLoader,
     "FastKreaLora": FastKreaLora,
     "FastKreaLoraStack": FastKreaLoraStack,
     "FastKreaSampler": FastKreaSampler,
+    "FastQwen21Sampler": FastQwen21Sampler,
+    "FastKreaUnload": FastKreaUnload,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -329,4 +502,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "FastKreaLora": "Fast Krea 2 LoRA",
     "FastKreaLoraStack": "Fast Krea 2 LoRA Stack",
     "FastKreaSampler": "Fast Krea 2 Sampler",
+    "FastQwen21Sampler": "Fast Qwen-Image 2.1 Turbo Sampler (T2I / I2I)",
+    "FastKreaUnload": "Fast Krea Unload / Free VRAM",
 }

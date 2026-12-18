@@ -86,6 +86,7 @@ class LaunchConfig:
     residency: str = "auto"  # auto | resident | staged
     max_resident_blocks: int = -1
     lora_mode: str = "side"  # side | merge (side = runtime BF16 branch, no re-quantization)
+    prompt_cache: bool = True
 
     def argv(self) -> List[str]:
         args = ["--model-dir", self.model_dir]
@@ -106,6 +107,8 @@ class LaunchConfig:
         if self.max_resident_blocks >= 0:
             args += ["--max-resident-blocks", str(int(self.max_resident_blocks))]
         args += ["--lora-mode", self.lora_mode]
+        if not self.prompt_cache:
+            args.append("--no-prompt-cache")
         return args
 
     def key(self) -> str:
@@ -120,6 +123,7 @@ class LaunchConfig:
                 "residency": self.residency,
                 "max_resident_blocks": int(self.max_resident_blocks),
                 "lora_mode": self.lora_mode,
+                "prompt_cache": bool(self.prompt_cache),
             },
             sort_keys=True,
         )
@@ -373,6 +377,95 @@ class EngineManager:
     def shutdown(self) -> None:
         with self._lock:
             self._stop_locked()
+
+    def generate_qwen21(
+        self,
+        prompt: str,
+        out_path: str,
+        width: int = 1024,
+        height: int = 1024,
+        seed: int = 42,
+        model_dir: str = "",
+        qwen21_dir: str = "",
+        ref_images: Optional[List[str]] = None,
+        max_resident_blocks: int = -1,
+        tiled_vae: int = -1,
+        prompt_cache: bool = True,
+        exe_hint: str = "",
+        timeout: float = REQUEST_TIMEOUT,
+    ) -> Dict[str, Any]:
+        """Run Qwen-Image-2.1-Turbo T2I / multi-ref I2I via the native CLI.
+
+        Automatically shuts down any resident Krea-2 --serve process first so the two
+        engines never compete for 16 GB WDDM VRAM.
+        """
+        exe = find_executable(exe_hint)
+        if exe is None:
+            raise FastKreaError(
+                "fast-krea executable not found. Build it (cmake --build build) or set FK_EXE."
+            )
+        with self._lock:
+            self._stop_locked()
+
+            argv = [
+                str(exe),
+                "--model", "qwen21",
+                "--prompt", str(prompt),
+                "--output", str(out_path),
+                "--width", str(int(width)),
+                "--height", str(int(height)),
+                "--seed", str(int(seed)),
+            ]
+            if model_dir:
+                argv += ["--model-dir", str(model_dir)]
+            if qwen21_dir:
+                argv += ["--qwen21-dir", str(qwen21_dir)]
+            for ref in (ref_images or []):
+                if ref:
+                    argv += ["--ref-image", str(ref)]
+            if max_resident_blocks >= 0:
+                argv += ["--max-resident-blocks", str(int(max_resident_blocks))]
+            if tiled_vae == 1:
+                argv.append("--tiled-vae")
+            elif tiled_vae == 0:
+                argv.append("--no-tiled-vae")
+            if not prompt_cache:
+                argv.append("--no-prompt-cache")
+
+            log(f"running Qwen-Image-2.1-Turbo: {' '.join(argv)}")
+            t0 = time.time()
+            try:
+                completed = subprocess.run(
+                    argv,
+                    cwd=str(PLUGIN_DIR),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    **_windows_no_window(),
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise FastKreaError(f"Qwen-Image-2.1 timed out after {timeout:.0f}s") from exc
+
+            elapsed = time.time() - t0
+            if ECHO_LOG and completed.stdout:
+                for line in completed.stdout.splitlines()[-40:]:
+                    log(line)
+            if completed.returncode != 0:
+                tail = "\n".join((completed.stdout or "").splitlines()[-20:])
+                raise FastKreaError(f"Qwen-Image-2.1 exited with code {completed.returncode}\n{tail}")
+            if not os.path.isfile(out_path):
+                raise FastKreaError(f"Qwen-Image-2.1 did not produce {out_path!r}")
+            return {
+                "ok": True,
+                "out": out_path,
+                "width": int(width),
+                "height": int(height),
+                "elapsed_s": elapsed,
+                "mode": "qwen21_i2i" if ref_images else "qwen21_t2i",
+            }
 
     @property
     def ready_info(self) -> Dict[str, Any]:
