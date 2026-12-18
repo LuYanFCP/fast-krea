@@ -979,4 +979,650 @@ bool Qwen21VaeDecoder::decode_to_png(
     return write_png(png_path, w_lat * kSpatialScale, h_lat * kSpatialScale, 4, rgba.data(), err_out);
 }
 
+// ============================================================================
+// AutoencoderKLQwenImage21 2D Encoder (RGBA [H, W, 4] -> Latent [64, H/16, W/16])
+// ============================================================================
+
+namespace {
+
+__global__ void q21_vae_rgba_u8_to_nhwc_bf16_kernel(
+    const uint8_t* __restrict__ src_u8,
+    __nv_bfloat16* __restrict__ dst_bf16,
+    size_t total) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const float v = (static_cast<float>(src_u8[idx]) / 255.0f) * 2.0f - 1.0f;
+    dst_bf16[idx] = __float2bfloat16(v);
+}
+
+// Im2Col for ZeroPad2d((0, 1, 0, 1)) + Conv2d(k=3, stride=2, pad=0) on output row chunk [row_start, row_start + chunk_rows)
+__global__ void q21_vae_im2col_3x3_stride2_chunk_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ col,
+    int H_in, int W_in, int Cin,
+    int W_out, int row_start, int chunk_rows) {
+    const size_t K = 9ULL * Cin;
+    const size_t total = static_cast<size_t>(chunk_rows) * W_out * K;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const size_t pix = idx / K;
+    const int k = static_cast<int>(idx % K);
+    const int local_yo = static_cast<int>(pix / W_out);
+    const int xo = static_cast<int>(pix % W_out);
+    const int yo = row_start + local_yo;
+
+    const int tap = k / Cin;
+    const int c = k % Cin;
+    const int ky = tap / 3;
+    const int kx = tap % 3;
+    const int iy = yo * 2 + ky;
+    const int ix = xo * 2 + kx;
+
+    if (iy < H_in && ix < W_in) {
+        col[idx] = src[(static_cast<size_t>(iy) * W_in + ix) * Cin + c];
+    } else {
+        col[idx] = __float2bfloat16(0.0f);
+    }
+}
+
+// Exact QwenImage21AvgDown3D residual shortcut addition (T=1, factor_t in {1,2}, factor_s in {1,2})
+__global__ void q21_vae_avg_down_add_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int H_in, int W_in,
+    int in_c, int out_c,
+    int factor_t, int factor_s) {
+    const int H_out = H_in / factor_s;
+    const int W_out = W_in / factor_s;
+    const size_t total = static_cast<size_t>(H_out) * W_out * out_c;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int c_out = static_cast<int>(idx % out_c);
+    const size_t pix = idx / out_c;
+    const int yo = static_cast<int>(pix / W_out);
+    const int xo = static_cast<int>(pix % W_out);
+
+    const int factor = factor_t * factor_s * factor_s;
+    const int group_size = (in_c * factor) / out_c;
+    const int real_t = factor_t - 1;
+
+    float sum = 0.0f;
+    for (int g = 0; g < group_size; ++g) {
+        int fk = c_out * group_size + g;
+        const int dx = fk % factor_s; fk /= factor_s;
+        const int dy = fk % factor_s; fk /= factor_s;
+        const int t_sub = fk % factor_t; fk /= factor_t;
+        const int c_in = fk;
+        if (t_sub == real_t) {
+            const int iy = yo * factor_s + dy;
+            const int ix = xo * factor_s + dx;
+            sum += __bfloat162float(src[(static_cast<size_t>(iy) * W_in + ix) * in_c + c_in]);
+        }
+    }
+    const float avg = sum / static_cast<float>(group_size);
+    dst[idx] = __float2bfloat16(__bfloat162float(dst[idx]) + avg);
+}
+
+// Extract mean (channels 0..63) from NHWC BF16 [H_lat, W_lat, 128] -> NCHW FP32 [64, H_lat, W_lat] with normalization
+__global__ void q21_vae_norm_nhwc128_to_nchw64_kernel(
+    const __nv_bfloat16* __restrict__ src_nhwc128,
+    float* __restrict__ dst_nchw64,
+    int h_lat, int w_lat, bool apply_norm) {
+    const size_t hw = static_cast<size_t>(h_lat) * w_lat;
+    const size_t total = hw * 64ULL;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int c = static_cast<int>(idx / hw);
+    const size_t pix = idx % hw;
+    float v = __bfloat162float(src_nhwc128[pix * 128ULL + c]);
+    if (apply_norm) {
+        v = (v - kQ21LatentsMean[c]) / kQ21LatentsStd[c];
+    }
+    dst_nchw64[idx] = v;
+}
+
+struct DownBlockWeights {
+    int in_c = 0;
+    int out_c = 0;
+    bool down_flag = false;
+    int factor_t = 1;
+    ResBlockWeights resnets[2];
+    Conv2dWeights downsample_conv;
+};
+
+} // namespace
+
+struct Qwen21VaeEncoder::Impl {
+    cublasHandle_t cublas = nullptr;
+    uint8_t* d_weights = nullptr;
+    size_t weight_bytes = 0;
+    bool loaded = false;
+
+    Conv2dWeights conv_in;
+    DownBlockWeights down_blocks[5];
+    ResBlockWeights mid_res0;
+    MidAttnWeights mid_attn;
+    ResBlockWeights mid_res1;
+    const float* d_norm_out = nullptr;
+    Conv2dWeights conv_out;
+    Conv2dWeights quant_conv;
+
+    __nv_bfloat16* d_im2col = nullptr;
+    size_t im2col_bytes = 0;
+
+    ~Impl() { unload(); }
+
+    void unload() noexcept {
+        if (d_im2col) { cudaFree(d_im2col); d_im2col = nullptr; im2col_bytes = 0; }
+        if (d_weights) { cudaFree(d_weights); d_weights = nullptr; weight_bytes = 0; }
+        if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
+        loaded = false;
+    }
+
+    bool ensure_im2col(size_t need, std::string* err_out) {
+        if (need <= im2col_bytes && d_im2col) return true;
+        if (d_im2col) cudaFree(d_im2col);
+        if (!check_cuda(cudaMalloc(&d_im2col, need), "Qwen21VaeEncoder malloc im2col", err_out)) {
+            d_im2col = nullptr;
+            im2col_bytes = 0;
+            return false;
+        }
+        im2col_bytes = need;
+        return true;
+    }
+
+    bool run_conv1x1(
+        const Conv2dWeights& conv,
+        const __nv_bfloat16* d_in,
+        __nv_bfloat16* d_out,
+        const __nv_bfloat16* d_res,
+        int num_pixels,
+        cudaStream_t stream,
+        std::string* err_out) {
+        const float alpha = 1.0f, beta = 0.0f;
+        if (!check_cublas(
+                cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                             conv.cout_pad, num_pixels, conv.cin,
+                             &alpha,
+                             conv.d_w, CUDA_R_16BF, conv.cin,
+                             d_in,     CUDA_R_16BF, conv.cin,
+                             &beta,
+                             d_out,    CUDA_R_16BF, conv.cout_pad,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                "Qwen21VaeEncoder::run_conv1x1", err_out)) {
+            return false;
+        }
+        if (conv.d_b) {
+            const size_t total = static_cast<size_t>(num_pixels) * conv.cout;
+            q21_vae_add_bias_res_kernel<<<static_cast<int>((total + 255ULL) / 256ULL), 256, 0, stream>>>(
+                d_out, conv.d_b, d_res, num_pixels, conv.cout);
+        }
+        return true;
+    }
+
+    bool run_conv3x3(
+        const Conv2dWeights& conv,
+        const __nv_bfloat16* d_in,
+        __nv_bfloat16* d_out,
+        const __nv_bfloat16* d_res,
+        int H, int W,
+        cudaStream_t stream,
+        std::string* err_out) {
+        const int K = 9 * conv.cin;
+        const size_t row_bytes = static_cast<size_t>(W) * K * sizeof(__nv_bfloat16);
+        int max_rows = std::max(1, static_cast<int>(kIm2ColBudgetBytes / std::max<size_t>(row_bytes, 1ULL)));
+        max_rows = std::min(max_rows, H);
+        if (!ensure_im2col(static_cast<size_t>(max_rows) * row_bytes, err_out)) return false;
+
+        const float alpha = 1.0f, beta = 0.0f;
+        for (int y0 = 0; y0 < H; y0 += max_rows) {
+            const int chunk_rows = std::min(max_rows, H - y0);
+            const int M = chunk_rows * W;
+            const size_t im2col_elems = static_cast<size_t>(M) * K;
+            q21_vae_im2col_3x3_chunk_kernel<<<static_cast<int>((im2col_elems + 255ULL) / 256ULL), 256, 0, stream>>>(
+                d_in, d_im2col, H, W, conv.cin, y0, chunk_rows);
+
+            __nv_bfloat16* out_ptr = d_out + static_cast<size_t>(y0) * W * conv.cout_pad;
+            if (!check_cublas(
+                    cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                 conv.cout_pad, M, K,
+                                 &alpha,
+                                 conv.d_w, CUDA_R_16BF, K,
+                                 d_im2col, CUDA_R_16BF, K,
+                                 &beta,
+                                 out_ptr,  CUDA_R_16BF, conv.cout_pad,
+                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                    "Qwen21VaeEncoder::run_conv3x3", err_out)) {
+                return false;
+            }
+        }
+        if (conv.d_b) {
+            const int num_pixels = H * W;
+            const size_t total = static_cast<size_t>(num_pixels) * conv.cout;
+            q21_vae_add_bias_res_kernel<<<static_cast<int>((total + 255ULL) / 256ULL), 256, 0, stream>>>(
+                d_out, conv.d_b, d_res, num_pixels, conv.cout);
+        }
+        return true;
+    }
+
+    bool run_conv3x3_stride2(
+        const Conv2dWeights& conv,
+        const __nv_bfloat16* d_in,
+        __nv_bfloat16* d_out,
+        int H_in, int W_in,
+        cudaStream_t stream,
+        std::string* err_out) {
+        const int H_out = H_in / 2;
+        const int W_out = W_in / 2;
+        const int K = 9 * conv.cin;
+        const size_t row_bytes = static_cast<size_t>(W_out) * K * sizeof(__nv_bfloat16);
+        int max_rows = std::max(1, static_cast<int>(kIm2ColBudgetBytes / std::max<size_t>(row_bytes, 1ULL)));
+        max_rows = std::min(max_rows, H_out);
+        if (!ensure_im2col(static_cast<size_t>(max_rows) * row_bytes, err_out)) return false;
+
+        const float alpha = 1.0f, beta = 0.0f;
+        for (int y0 = 0; y0 < H_out; y0 += max_rows) {
+            const int chunk_rows = std::min(max_rows, H_out - y0);
+            const int M = chunk_rows * W_out;
+            const size_t im2col_elems = static_cast<size_t>(M) * K;
+            q21_vae_im2col_3x3_stride2_chunk_kernel<<<static_cast<int>((im2col_elems + 255ULL) / 256ULL), 256, 0, stream>>>(
+                d_in, d_im2col, H_in, W_in, conv.cin, W_out, y0, chunk_rows);
+
+            __nv_bfloat16* out_ptr = d_out + static_cast<size_t>(y0) * W_out * conv.cout_pad;
+            if (!check_cublas(
+                    cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                 conv.cout_pad, M, K,
+                                 &alpha,
+                                 conv.d_w, CUDA_R_16BF, K,
+                                 d_im2col, CUDA_R_16BF, K,
+                                 &beta,
+                                 out_ptr,  CUDA_R_16BF, conv.cout_pad,
+                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                    "Qwen21VaeEncoder::run_conv3x3_stride2", err_out)) {
+                return false;
+            }
+        }
+        if (conv.d_b) {
+            const int num_pixels = H_out * W_out;
+            const size_t total = static_cast<size_t>(num_pixels) * conv.cout;
+            q21_vae_add_bias_res_kernel<<<static_cast<int>((total + 255ULL) / 256ULL), 256, 0, stream>>>(
+                d_out, conv.d_b, nullptr, num_pixels, conv.cout);
+        }
+        return true;
+    }
+
+    bool run_resblock(
+        const ResBlockWeights& rb,
+        const __nv_bfloat16* d_in,
+        __nv_bfloat16* d_out,
+        __nv_bfloat16* d_tmp1,
+        __nv_bfloat16* d_tmp2,
+        int H, int W,
+        cudaStream_t stream,
+        std::string* err_out) {
+        const int N = H * W;
+        const __nv_bfloat16* d_skip = d_in;
+        if (rb.has_shortcut) {
+            if (!run_conv1x1(rb.shortcut, d_in, d_tmp2, nullptr, N, stream, err_out)) return false;
+            d_skip = d_tmp2;
+        }
+        q21_vae_rmsnorm_nhwc_kernel<true><<<N, 256, 0, stream>>>(d_in, d_tmp1, rb.d_norm1, rb.conv1.cin);
+        if (!run_conv3x3(rb.conv1, d_tmp1, d_out, nullptr, H, W, stream, err_out)) return false;
+        q21_vae_rmsnorm_nhwc_kernel<true><<<N, 256, 0, stream>>>(d_out, d_tmp1, rb.d_norm2, rb.conv2.cin);
+        if (!run_conv3x3(rb.conv2, d_tmp1, d_out, d_skip, H, W, stream, err_out)) return false;
+        return true;
+    }
+};
+
+Qwen21VaeEncoder::Qwen21VaeEncoder() : impl_(new Impl()) {}
+Qwen21VaeEncoder::~Qwen21VaeEncoder() { delete impl_; }
+
+bool Qwen21VaeEncoder::is_loaded() const noexcept { return impl_->loaded; }
+size_t Qwen21VaeEncoder::weight_vram_bytes() const noexcept { return impl_->weight_bytes; }
+void Qwen21VaeEncoder::unload() noexcept { impl_->unload(); }
+
+bool Qwen21VaeEncoder::load(const std::string& safetensors_path, std::string* err_out) {
+    impl_->unload();
+
+    SafetensorsFile sf;
+    if (!sf.open(safetensors_path, err_out)) return false;
+
+    struct UploadItem {
+        std::vector<uint8_t> data;
+        size_t gpu_off = 0;
+    };
+    std::vector<UploadItem> uploads;
+    size_t total_gpu = 0;
+
+    auto add_blob = [&](std::vector<uint8_t>&& bytes) -> size_t {
+        const size_t off = total_gpu;
+        total_gpu = align_up(off + bytes.size());
+        uploads.push_back(UploadItem{std::move(bytes), off});
+        return off;
+    };
+
+    auto load_f32_vec = [&](const std::string& name, int expected_n, size_t& out_off) -> bool {
+        const TensorInfo* ti = sf.find(name);
+        if (!ti || ti->numel() != expected_n) {
+            if (err_out) *err_out = "Missing/mismatched VAE encoder vector: " + name;
+            return false;
+        }
+        const uint8_t* ptr = sf.data_ptr(*ti);
+        std::vector<uint8_t> buf(static_cast<size_t>(expected_n) * sizeof(float));
+        float* dst = reinterpret_cast<float*>(buf.data());
+        if (ti->dtype == DType::BF16) {
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(ptr);
+            for (int i = 0; i < expected_n; ++i) dst[i] = bf16_bits_to_f32(src[i]);
+        } else if (ti->dtype == DType::F32) {
+            std::memcpy(dst, ptr, buf.size());
+        } else {
+            if (err_out) *err_out = "Unsupported dtype for VAE encoder vector: " + name;
+            return false;
+        }
+        out_off = add_blob(std::move(buf));
+        return true;
+    };
+
+    auto load_conv2d = [&](const std::string& prefix, int cout, int cin, int ksize, int cout_pad,
+                           size_t& w_off, size_t& b_off, Conv2dWeights& cw) -> bool {
+        const std::string wname = prefix + ".weight";
+        const std::string bname = prefix + ".bias";
+        const TensorInfo* ti_w = sf.find(wname);
+        if (!ti_w || ti_w->dtype != DType::BF16 || ti_w->shape.size() != 4 ||
+            ti_w->shape[0] != cout || ti_w->shape[1] != cin ||
+            ti_w->shape[2] != ksize || ti_w->shape[3] != ksize) {
+            if (err_out) *err_out = "Missing/mismatched VAE encoder conv: " + wname;
+            return false;
+        }
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(sf.data_ptr(*ti_w));
+        const int kk = ksize * ksize;
+        const size_t K = static_cast<size_t>(kk) * cin;
+        std::vector<uint8_t> buf(static_cast<size_t>(cout_pad) * K * sizeof(uint16_t), 0);
+        uint16_t* dst = reinterpret_cast<uint16_t*>(buf.data());
+        for (int co = 0; co < cout; ++co) {
+            for (int ci = 0; ci < cin; ++ci) {
+                for (int t = 0; t < kk; ++t) {
+                    dst[static_cast<size_t>(co) * K + static_cast<size_t>(t) * cin + ci] =
+                        src[(static_cast<size_t>(co) * cin + ci) * kk + t];
+                }
+            }
+        }
+        w_off = add_blob(std::move(buf));
+        if (!load_f32_vec(bname, cout, b_off)) return false;
+        cw.cin = cin;
+        cw.cout = cout;
+        cw.cout_pad = cout_pad;
+        cw.ksize = ksize;
+        return true;
+    };
+
+    struct ConvOff { size_t w = 0, b = 0; };
+    struct ResOff { size_t n1 = 0, n2 = 0; ConvOff c1, c2, sc; };
+    struct DownOff { ResOff res[2]; ConvOff down; };
+
+    ConvOff o_cin, o_cout, o_qconv, o_attn_qkv, o_attn_proj;
+    ResOff o_mid0, o_mid1;
+    size_t o_attn_n = 0, o_norm_out = 0;
+    DownOff o_down[5];
+
+    if (!load_conv2d("encoder.conv_in", 96, 4, 3, 96, o_cin.w, o_cin.b, impl_->conv_in)) return false;
+
+    auto load_res = [&](const std::string& pfx, int in_c, int out_c, ResOff& ro, ResBlockWeights& rb) -> bool {
+        if (!load_f32_vec(pfx + ".norm1.gamma", in_c, ro.n1)) return false;
+        if (!load_conv2d(pfx + ".conv1", out_c, in_c, 3, out_c, ro.c1.w, ro.c1.b, rb.conv1)) return false;
+        if (!load_f32_vec(pfx + ".norm2.gamma", out_c, ro.n2)) return false;
+        if (!load_conv2d(pfx + ".conv2", out_c, out_c, 3, out_c, ro.c2.w, ro.c2.b, rb.conv2)) return false;
+        rb.has_shortcut = (in_c != out_c);
+        if (rb.has_shortcut) {
+            if (!load_conv2d(pfx + ".conv_shortcut", out_c, in_c, 1, out_c, ro.sc.w, ro.sc.b, rb.shortcut)) return false;
+        }
+        return true;
+    };
+
+    constexpr int kDnIn[5]    = {96,  96, 192, 384, 768};
+    constexpr int kDnOut[5]   = {96, 192, 384, 768, 768};
+    constexpr bool kDnFlag[5] = {true, true, true, true, false};
+    constexpr int kDnFt[5]    = {1, 2, 2, 2, 1};
+
+    for (int d = 0; d < 5; ++d) {
+        auto& db = impl_->down_blocks[d];
+        db.in_c = kDnIn[d];
+        db.out_c = kDnOut[d];
+        db.down_flag = kDnFlag[d];
+        db.factor_t = kDnFt[d];
+        const std::string dpfx = "encoder.down_blocks." + std::to_string(d);
+        for (int r = 0; r < 2; ++r) {
+            const int rc_in = (r == 0) ? db.in_c : db.out_c;
+            if (!load_res(dpfx + ".resnets." + std::to_string(r), rc_in, db.out_c, o_down[d].res[r], db.resnets[r])) {
+                return false;
+            }
+        }
+        if (db.down_flag) {
+            if (!load_conv2d(dpfx + ".downsampler.resample.1", db.out_c, db.out_c, 3, db.out_c,
+                             o_down[d].down.w, o_down[d].down.b, db.downsample_conv)) {
+                return false;
+            }
+        }
+    }
+
+    if (!load_res("encoder.mid_block.resnets.0", 768, 768, o_mid0, impl_->mid_res0)) return false;
+    if (!load_f32_vec("encoder.mid_block.attentions.0.norm.gamma", 768, o_attn_n)) return false;
+    if (!load_conv2d("encoder.mid_block.attentions.0.to_qkv", 2304, 768, 1, 2304, o_attn_qkv.w, o_attn_qkv.b, impl_->mid_attn.to_qkv)) return false;
+    if (!load_conv2d("encoder.mid_block.attentions.0.proj", 768, 768, 1, 768, o_attn_proj.w, o_attn_proj.b, impl_->mid_attn.proj)) return false;
+    if (!load_res("encoder.mid_block.resnets.1", 768, 768, o_mid1, impl_->mid_res1)) return false;
+
+    if (!load_f32_vec("encoder.norm_out.gamma", 768, o_norm_out)) return false;
+    if (!load_conv2d("encoder.conv_out", 128, 768, 3, 128, o_cout.w, o_cout.b, impl_->conv_out)) return false;
+    if (!load_conv2d("quant_conv", 128, 128, 1, 128, o_qconv.w, o_qconv.b, impl_->quant_conv)) return false;
+
+    if (!check_cuda(cudaMalloc(&impl_->d_weights, total_gpu), "Qwen21VaeEncoder cudaMalloc weights", err_out)) {
+        impl_->unload();
+        return false;
+    }
+    impl_->weight_bytes = total_gpu;
+    for (const auto& item : uploads) {
+        if (!check_cuda(cudaMemcpy(impl_->d_weights + item.gpu_off, item.data.data(), item.data.size(), cudaMemcpyHostToDevice),
+                        "Qwen21VaeEncoder upload weight", err_out)) {
+            impl_->unload();
+            return false;
+        }
+    }
+
+    auto bind_conv = [&](Conv2dWeights& cw, const ConvOff& co) {
+        cw.d_w = reinterpret_cast<const __nv_bfloat16*>(impl_->d_weights + co.w);
+        cw.d_b = reinterpret_cast<const float*>(impl_->d_weights + co.b);
+    };
+    auto bind_res = [&](ResBlockWeights& rb, const ResOff& ro) {
+        rb.d_norm1 = reinterpret_cast<const float*>(impl_->d_weights + ro.n1);
+        rb.d_norm2 = reinterpret_cast<const float*>(impl_->d_weights + ro.n2);
+        bind_conv(rb.conv1, ro.c1);
+        bind_conv(rb.conv2, ro.c2);
+        if (rb.has_shortcut) bind_conv(rb.shortcut, ro.sc);
+    };
+
+    bind_conv(impl_->conv_in, o_cin);
+    for (int d = 0; d < 5; ++d) {
+        for (int r = 0; r < 2; ++r) bind_res(impl_->down_blocks[d].resnets[r], o_down[d].res[r]);
+        if (impl_->down_blocks[d].down_flag) bind_conv(impl_->down_blocks[d].downsample_conv, o_down[d].down);
+    }
+    bind_res(impl_->mid_res0, o_mid0);
+    impl_->mid_attn.d_norm = reinterpret_cast<const float*>(impl_->d_weights + o_attn_n);
+    bind_conv(impl_->mid_attn.to_qkv, o_attn_qkv);
+    bind_conv(impl_->mid_attn.proj, o_attn_proj);
+    bind_res(impl_->mid_res1, o_mid1);
+    impl_->d_norm_out = reinterpret_cast<const float*>(impl_->d_weights + o_norm_out);
+    bind_conv(impl_->conv_out, o_cout);
+    bind_conv(impl_->quant_conv, o_qconv);
+
+    if (!check_cublas(cublasCreate(&impl_->cublas), "Qwen21VaeEncoder cublasCreate", err_out)) {
+        impl_->unload();
+        return false;
+    }
+
+    impl_->loaded = true;
+    return true;
+}
+
+bool Qwen21VaeEncoder::encode_rgba_u8(
+    const uint8_t* h_rgba_u8,
+    int width,
+    int height,
+    std::vector<float>& latent_nchw_out,
+    bool apply_norm,
+    Qwen21VaeEncodeStats* stats_out,
+    std::string* err_out) {
+    if (!impl_->loaded) {
+        if (err_out) *err_out = "Qwen21VaeEncoder is not loaded";
+        return false;
+    }
+    if ((width % kSpatialScale) != 0 || (height % kSpatialScale) != 0) {
+        if (err_out) *err_out = "Qwen21VaeEncoder requires width and height divisible by 16";
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const int h_lat = height / kSpatialScale;
+    const int w_lat = width / kSpatialScale;
+
+    // Peak activation size across stages:
+    //   Stage 0: H*W*96
+    //   Stage 1: (H/2)*(W/2)*192 = H*W*48
+    //   Stage 2: (H/4)*(W/4)*384 = H*W*24
+    //   Stage 3: (H/8)*(W/8)*768 = H*W*12
+    //   Mid attn qkv: (H/16)*(W/16)*2304 = H*W*9
+    const size_t max_elems = std::max(
+        static_cast<size_t>(height) * width * 96ULL,
+        static_cast<size_t>(h_lat) * w_lat * 2304ULL);
+
+    uint8_t* d_rgba_u8 = nullptr;
+    __nv_bfloat16* d_buf_a = nullptr;
+    __nv_bfloat16* d_buf_b = nullptr;
+    __nv_bfloat16* d_tmp1 = nullptr;
+    __nv_bfloat16* d_tmp2 = nullptr;
+    __nv_bfloat16* d_xcopy = nullptr;
+    float* d_lat_out = nullptr;
+
+    auto cleanup = [&]() {
+        if (d_rgba_u8) cudaFree(d_rgba_u8);
+        if (d_buf_a) cudaFree(d_buf_a);
+        if (d_buf_b) cudaFree(d_buf_b);
+        if (d_tmp1) cudaFree(d_tmp1);
+        if (d_tmp2) cudaFree(d_tmp2);
+        if (d_xcopy) cudaFree(d_xcopy);
+        if (d_lat_out) cudaFree(d_lat_out);
+    };
+
+    const size_t rgba_bytes = static_cast<size_t>(height) * width * 4ULL;
+    const size_t lat_elems = static_cast<size_t>(h_lat) * w_lat * 64ULL;
+
+    if (!check_cuda(cudaMalloc(&d_rgba_u8, rgba_bytes), "vae_enc rgba", err_out) ||
+        !check_cuda(cudaMalloc(&d_buf_a, max_elems * sizeof(__nv_bfloat16)), "vae_enc buf_a", err_out) ||
+        !check_cuda(cudaMalloc(&d_buf_b, max_elems * sizeof(__nv_bfloat16)), "vae_enc buf_b", err_out) ||
+        !check_cuda(cudaMalloc(&d_tmp1,  max_elems * sizeof(__nv_bfloat16)), "vae_enc tmp1", err_out) ||
+        !check_cuda(cudaMalloc(&d_tmp2,  max_elems * sizeof(__nv_bfloat16)), "vae_enc tmp2", err_out) ||
+        !check_cuda(cudaMalloc(&d_xcopy, max_elems * sizeof(__nv_bfloat16)), "vae_enc xcopy", err_out) ||
+        !check_cuda(cudaMalloc(&d_lat_out, lat_elems * sizeof(float)), "vae_enc lat_out", err_out)) {
+        cleanup();
+        return false;
+    }
+
+    cudaStream_t stream = nullptr;
+    cudaMemcpy(d_rgba_u8, h_rgba_u8, rgba_bytes, cudaMemcpyHostToDevice);
+    q21_vae_rgba_u8_to_nhwc_bf16_kernel<<<static_cast<int>((rgba_bytes + 255ULL) / 256ULL), 256, 0, stream>>>(
+        d_rgba_u8, d_buf_b, rgba_bytes);
+
+    // 1. conv_in: [H, W, 4] -> [H, W, 96]
+    if (!impl_->run_conv3x3(impl_->conv_in, d_buf_b, d_buf_a, nullptr, height, width, stream, err_out)) {
+        cleanup();
+        return false;
+    }
+
+    // 2. Five DownBlocks (0..3 with 2x downsample + AvgDown3D shortcut, 4 with identity shortcut)
+    int cur_h = height, cur_w = width;
+    for (int d = 0; d < 5; ++d) {
+        const auto& db = impl_->down_blocks[d];
+        cudaMemcpyAsync(d_xcopy, d_buf_a,
+                        static_cast<size_t>(cur_h) * cur_w * db.in_c * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, stream);
+
+        for (int r = 0; r < 2; ++r) {
+            if (!impl_->run_resblock(db.resnets[r], d_buf_a, d_buf_b, d_tmp1, d_tmp2, cur_h, cur_w, stream, err_out)) {
+                cleanup();
+                return false;
+            }
+            std::swap(d_buf_a, d_buf_b);
+        }
+
+        const int next_h = db.down_flag ? (cur_h / 2) : cur_h;
+        const int next_w = db.down_flag ? (cur_w / 2) : cur_w;
+        if (db.down_flag) {
+            if (!impl_->run_conv3x3_stride2(db.downsample_conv, d_buf_a, d_buf_b, cur_h, cur_w, stream, err_out)) {
+                cleanup();
+                return false;
+            }
+            std::swap(d_buf_a, d_buf_b);
+        }
+
+        const size_t out_elems = static_cast<size_t>(next_h) * next_w * db.out_c;
+        q21_vae_avg_down_add_kernel<<<static_cast<int>((out_elems + 255ULL) / 256ULL), 256, 0, stream>>>(
+            d_xcopy, d_buf_a, cur_h, cur_w, db.in_c, db.out_c, db.factor_t, db.down_flag ? 2 : 1);
+        cur_h = next_h;
+        cur_w = next_w;
+    }
+
+    // 3. Mid block: res0 -> attn (768) -> res1
+    if (!impl_->run_resblock(impl_->mid_res0, d_buf_a, d_buf_b, d_tmp1, d_tmp2, cur_h, cur_w, stream, err_out)) {
+        cleanup();
+        return false;
+    }
+    {
+        const int N = cur_h * cur_w;
+        q21_vae_rmsnorm_nhwc_kernel<false><<<N, 256, 0, stream>>>(d_buf_b, d_tmp1, impl_->mid_attn.d_norm, 768);
+        if (!impl_->run_conv1x1(impl_->mid_attn.to_qkv, d_tmp1, d_tmp2, nullptr, N, stream, err_out)) {
+            cleanup();
+            return false;
+        }
+        const size_t smem_bytes = (768ULL + 8ULL) * sizeof(float);
+        q21_vae_mid_attn_kernel<<<N, 256, smem_bytes, stream>>>(
+            d_tmp2, d_tmp1, N, 768, 1.0f / std::sqrt(768.0f));
+        if (!impl_->run_conv1x1(impl_->mid_attn.proj, d_tmp1, d_buf_a, d_buf_b, N, stream, err_out)) {
+            cleanup();
+            return false;
+        }
+    }
+    if (!impl_->run_resblock(impl_->mid_res1, d_buf_a, d_buf_b, d_tmp1, d_tmp2, cur_h, cur_w, stream, err_out)) {
+        cleanup();
+        return false;
+    }
+
+    // 4. Head: norm_out + SiLU -> conv_out (768 -> 128) -> quant_conv (128 -> 128) -> extract mean [64] + norm
+    const int N_lat = cur_h * cur_w;
+    q21_vae_rmsnorm_nhwc_kernel<true><<<N_lat, 256, 0, stream>>>(d_buf_b, d_tmp1, impl_->d_norm_out, 768);
+    if (!impl_->run_conv3x3(impl_->conv_out, d_tmp1, d_buf_a, nullptr, cur_h, cur_w, stream, err_out) ||
+        !impl_->run_conv1x1(impl_->quant_conv, d_buf_a, d_buf_b, nullptr, N_lat, stream, err_out)) {
+        cleanup();
+        return false;
+    }
+
+    q21_vae_norm_nhwc128_to_nchw64_kernel<<<static_cast<int>((lat_elems + 255ULL) / 256ULL), 256, 0, stream>>>(
+        d_buf_b, d_lat_out, cur_h, cur_w, apply_norm);
+
+    latent_nchw_out.resize(lat_elems);
+    if (!check_cuda(cudaMemcpy(latent_nchw_out.data(), d_lat_out, lat_elems * sizeof(float), cudaMemcpyDeviceToHost),
+                    "download encoded latent", err_out)) {
+        cleanup();
+        return false;
+    }
+
+    cleanup();
+    const auto t1 = std::chrono::steady_clock::now();
+    if (stats_out) {
+        stats_out->total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        stats_out->weight_vram_bytes = impl_->weight_bytes;
+    }
+    return true;
+}
+
 } // namespace fk

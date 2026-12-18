@@ -70,4 +70,47 @@ private:
     Impl* impl_ = nullptr;
 };
 
+struct Qwen21VaeEncodeStats {
+    double total_ms = 0.0;
+    size_t weight_vram_bytes = 0;
+};
+
+// Standalone C++/CUDA 2D VAE Encoder for AutoencoderKLQwenImage21:
+// - 4-channel RGBA -> 64-channel 16x downsampled latent (mean / argmax mode)
+// - base_dim=96, dim_mult=[1,2,4,8,8], is_residual=true (QwenImage21AvgDown3D shortcuts)
+// - Applies official 64-channel (z - latents_mean) / latents_std normalization.
+class Qwen21VaeEncoder {
+public:
+    static constexpr int kLatentChannels = 64;
+    static constexpr int kSpatialScale = 16;
+    static constexpr int kInChannels = 4; // RGBA
+
+    Qwen21VaeEncoder();
+    ~Qwen21VaeEncoder();
+
+    Qwen21VaeEncoder(const Qwen21VaeEncoder&) = delete;
+    Qwen21VaeEncoder& operator=(const Qwen21VaeEncoder&) = delete;
+
+    bool load(const std::string& safetensors_path, std::string* err_out = nullptr);
+    void unload() noexcept;
+
+    bool is_loaded() const noexcept;
+    size_t weight_vram_bytes() const noexcept;
+
+    // Encode host NHWC uint8 RGBA [height * width * 4] -> host NCHW FP32 latent [64, height/16, width/16].
+    // Requires height and width divisible by 16.
+    bool encode_rgba_u8(
+        const uint8_t* h_rgba_u8,
+        int width,
+        int height,
+        std::vector<float>& latent_nchw_out,
+        bool apply_norm = true,
+        Qwen21VaeEncodeStats* stats_out = nullptr,
+        std::string* err_out = nullptr);
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
 } // namespace fk

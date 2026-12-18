@@ -79,6 +79,7 @@ add_library(fast_krea_core STATIC
     src/qwen3_encoder.cu
     src/qwen_vae.cu
     src/qwen21_vae.cu
+    src/image_io.cpp
     src/png_writer.cpp
 )
 
@@ -92,6 +93,9 @@ target_link_libraries(fast_krea_core PUBLIC
     CUDA::cublas
     CUDA::cublasLt
 )
+if(WIN32)
+    target_link_libraries(fast_krea_core PUBLIC windowscodecs ole32)
+endif()
 
 if(FK_HAS_CUDNN)
     target_include_directories(fast_krea_core PUBLIC "${CUDNN_INCLUDE_DIR}")
@@ -122,6 +126,7 @@ set(FK_TESTS
     test_dit_e2e
     test_qwen21_dit
     test_qwen21_encoder
+    test_qwen21_vae
     test_vae
     test_encoder
     test_lora
