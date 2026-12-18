@@ -343,6 +343,18 @@ void fused_swiglu_packed_bf16(
     int inter_dim,
     cudaStream_t stream = nullptr);
 
+// Split concatenated [rows, H + KV + KV + H] BF16 QKV+Gate projection into separate Q, K, V, Gate tensors.
+void split_qkv_gate_bf16(
+    const __nv_bfloat16* qkvg,
+    __nv_bfloat16* q,
+    __nv_bfloat16* k,
+    __nv_bfloat16* v,
+    __nv_bfloat16* gate,
+    int rows,
+    int H,
+    int KV,
+    cudaStream_t stream = nullptr);
+
 // Fused Gated Sigmoid Attention output scaling: out[i] = sigmoid(gate[i]) * attn_out[i]
 void fused_sigmoid_gate_bf16(
     const __nv_bfloat16* gate,

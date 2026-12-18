@@ -1899,6 +1899,54 @@ void fused_swiglu_bf16(
     fused_swiglu_bf16_kernel<<<grid, threads, 0, stream>>>(gate, up, out, numel);
 }
 
+__global__ void fused_swiglu_packed_bf16_vec8_kernel(
+    const uint4* __restrict__ gate_up,
+    uint4* __restrict__ out,
+    int rows,
+    int inter_vec) {
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(inter_vec);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const size_t r = idx / static_cast<size_t>(inter_vec);
+    const size_t c = idx - r * static_cast<size_t>(inter_vec);
+    const size_t row_base = r * (static_cast<size_t>(inter_vec) * 2ULL);
+    float gv[8], uv[8];
+    unpack_bf16x8(gate_up[row_base + c], gv);
+    unpack_bf16x8(gate_up[row_base + static_cast<size_t>(inter_vec) + c], uv);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        gv[i] = (gv[i] / (1.0f + __expf(-gv[i]))) * uv[i];
+    }
+    out[idx] = pack_bf16x8(gv);
+}
+
+__global__ void split_qkv_gate_bf16_vec8_kernel(
+    const uint4* __restrict__ qkvg,
+    uint4* __restrict__ q,
+    uint4* __restrict__ k,
+    uint4* __restrict__ v,
+    uint4* __restrict__ gate,
+    int rows,
+    int h_vec,
+    int kv_vec) {
+    const int tot_vec = h_vec + kv_vec + kv_vec + h_vec;
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(tot_vec);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const size_t r = idx / static_cast<size_t>(tot_vec);
+    const int c = static_cast<int>(idx - r * static_cast<size_t>(tot_vec));
+    const uint4 val = qkvg[idx];
+    if (c < h_vec) {
+        q[r * static_cast<size_t>(h_vec) + static_cast<size_t>(c)] = val;
+    } else if (c < h_vec + kv_vec) {
+        k[r * static_cast<size_t>(kv_vec) + static_cast<size_t>(c - h_vec)] = val;
+    } else if (c < h_vec + 2 * kv_vec) {
+        v[r * static_cast<size_t>(kv_vec) + static_cast<size_t>(c - h_vec - kv_vec)] = val;
+    } else {
+        gate[r * static_cast<size_t>(h_vec) + static_cast<size_t>(c - h_vec - 2 * kv_vec)] = val;
+    }
+}
+
 void fused_swiglu_packed_bf16(
     const __nv_bfloat16* gate_up,
     __nv_bfloat16* out,
@@ -1907,9 +1955,43 @@ void fused_swiglu_packed_bf16(
     cudaStream_t stream) {
     const size_t total = static_cast<size_t>(rows) * inter_dim;
     if (total == 0) return;
+    if ((inter_dim & 7) == 0 && is_aligned16(gate_up) && is_aligned16(out)) {
+        const int inter_vec = inter_dim >> 3;
+        const size_t n_vec = static_cast<size_t>(rows) * static_cast<size_t>(inter_vec);
+        constexpr int threads = 256;
+        const int grid = static_cast<int>((n_vec + threads - 1) / threads);
+        fused_swiglu_packed_bf16_vec8_kernel<<<grid, threads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(gate_up), reinterpret_cast<uint4*>(out), rows, inter_vec);
+        return;
+    }
     constexpr int threads = 256;
     const int grid = static_cast<int>((total + threads - 1) / threads);
     fused_swiglu_packed_bf16_kernel<<<grid, threads, 0, stream>>>(gate_up, out, rows, inter_dim);
+}
+
+void split_qkv_gate_bf16(
+    const __nv_bfloat16* qkvg,
+    __nv_bfloat16* q,
+    __nv_bfloat16* k,
+    __nv_bfloat16* v,
+    __nv_bfloat16* gate,
+    int rows,
+    int H,
+    int KV,
+    cudaStream_t stream) {
+    if (rows <= 0 || H <= 0 || KV <= 0) return;
+    const int h_vec = H >> 3;
+    const int kv_vec = KV >> 3;
+    const size_t n_vec = static_cast<size_t>(rows) * static_cast<size_t>(h_vec + kv_vec + kv_vec + h_vec);
+    constexpr int threads = 256;
+    const int grid = static_cast<int>((n_vec + threads - 1) / threads);
+    split_qkv_gate_bf16_vec8_kernel<<<grid, threads, 0, stream>>>(
+        reinterpret_cast<const uint4*>(qkvg),
+        reinterpret_cast<uint4*>(q),
+        reinterpret_cast<uint4*>(k),
+        reinterpret_cast<uint4*>(v),
+        reinterpret_cast<uint4*>(gate),
+        rows, h_vec, kv_vec);
 }
 
 void fused_sigmoid_gate_bf16(

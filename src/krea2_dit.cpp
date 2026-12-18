@@ -2424,17 +2424,51 @@ bool Krea2DitEngine::emit_step_kernels(
             fused_gated_residual_bf16(ws.d_x, postgate, ws.d_wo, ws.d_x, L_pad, H, true, stream);
             prof_end();
         } else {
-            // --- Direct BF16 Tensor Core Path ---
+            // --- Direct BF16 Tensor Core Path (with 4-in-1 QKV+Gate and 2-in-1 MLP Gate+Up Fusion) ---
+            const int KV = config_.kv_dim();
+            const int qkvg_out = H + 2 * KV + H;
+            const bool can_fuse_qkvg =
+                (blk.attn_wq.format == QuantFormat::BF16 &&
+                 blk.attn_wk.format == QuantFormat::BF16 &&
+                 blk.attn_wv.format == QuantFormat::BF16 &&
+                 blk.attn_gate.format == QuantFormat::BF16 &&
+                 blk.attn_wk.weight == blk.attn_wq.weight + block_blob_layout_.attn_wq.weight_bytes &&
+                 blk.attn_wv.weight == blk.attn_wk.weight + block_blob_layout_.attn_wk.weight_bytes &&
+                 blk.attn_gate.weight == blk.attn_wv.weight + block_blob_layout_.attn_wv.weight_bytes &&
+                 I >= qkvg_out && (H & 7) == 0 && (KV & 7) == 0);
+
             prof_begin("rmsnorm_adaln");
             fused_rmsnorm_adaln_bf16(ws.d_x, blk.prenorm_scale, prescale, preshift, ws.d_h,
                                      L_pad, H, true, eps, stream, /*add_one=*/true);
             prof_end();
 
             prof_begin("gemm_qkv_gate");
-            if (!linear_bf16_in(L_pad, ws.d_h, blk.attn_wq,   ws.d_dequant_w, ws.d_q,     stream, err_out)) return false;
-            if (!linear_bf16_in(L_pad, ws.d_h, blk.attn_wk,   ws.d_dequant_w, ws.d_k,     stream, err_out)) return false;
-            if (!linear_bf16_in(L_pad, ws.d_h, blk.attn_wv,   ws.d_dequant_w, ws.d_v,     stream, err_out)) return false;
-            if (!linear_bf16_in(L_pad, ws.d_h, blk.attn_gate, ws.d_dequant_w, ws.d_agate, stream, err_out)) return false;
+            if (can_fuse_qkvg) {
+                if (!cublas_lt_.gemm_bf16(
+                        L_pad, qkvg_out, H,
+                        ws.d_h, reinterpret_cast<const __nv_bfloat16*>(blk.attn_wq.weight),
+                        ws.d_mgate, 1.0f, 0.0f, nullptr, stream, err_out)) {
+                    return false;
+                }
+                split_qkv_gate_bf16(ws.d_mgate, ws.d_q, ws.d_k, ws.d_v, ws.d_agate, L_pad, H, KV, stream);
+                if (blk.attn_wq.lora && !blk.attn_wq.lora->empty()) {
+                    if (!apply_lora_branches(*blk.attn_wq.lora, L_pad, ws.d_h, ws.d_q, stream, err_out)) return false;
+                }
+                if (blk.attn_wk.lora && !blk.attn_wk.lora->empty()) {
+                    if (!apply_lora_branches(*blk.attn_wk.lora, L_pad, ws.d_h, ws.d_k, stream, err_out)) return false;
+                }
+                if (blk.attn_wv.lora && !blk.attn_wv.lora->empty()) {
+                    if (!apply_lora_branches(*blk.attn_wv.lora, L_pad, ws.d_h, ws.d_v, stream, err_out)) return false;
+                }
+                if (blk.attn_gate.lora && !blk.attn_gate.lora->empty()) {
+                    if (!apply_lora_branches(*blk.attn_gate.lora, L_pad, ws.d_h, ws.d_agate, stream, err_out)) return false;
+                }
+            } else {
+                if (!linear_bf16_in(L_pad, ws.d_h, blk.attn_wq,   ws.d_dequant_w, ws.d_q,     stream, err_out)) return false;
+                if (!linear_bf16_in(L_pad, ws.d_h, blk.attn_wk,   ws.d_dequant_w, ws.d_k,     stream, err_out)) return false;
+                if (!linear_bf16_in(L_pad, ws.d_h, blk.attn_wv,   ws.d_dequant_w, ws.d_v,     stream, err_out)) return false;
+                if (!linear_bf16_in(L_pad, ws.d_h, blk.attn_gate, ws.d_dequant_w, ws.d_agate, stream, err_out)) return false;
+            }
             prof_end();
 
             prof_begin("qk_norm_rope");
@@ -2469,16 +2503,44 @@ bool Krea2DitEngine::emit_step_kernels(
                                      L_pad, H, true, eps, stream, /*add_one=*/true);
             prof_end();
 
-            prof_begin("gemm_mlp_gu");
-            if (!linear_bf16_in(L_pad, ws.d_h, blk.mlp_gate, ws.d_dequant_w, ws.d_mgate, stream, err_out)) return false;
-            if (!linear_bf16_in(L_pad, ws.d_h, blk.mlp_up,   ws.d_dequant_w, ws.d_mup,   stream, err_out)) return false;
-            prof_end();
+            const bool mlp_has_side_lora =
+                (blk.mlp_gate.lora && !blk.mlp_gate.lora->empty()) ||
+                (blk.mlp_up.lora && !blk.mlp_up.lora->empty());
+            const bool can_fuse_mlp_gu =
+                (!dbg_first && !mlp_has_side_lora &&
+                 blk.mlp_gate.format == QuantFormat::BF16 &&
+                 blk.mlp_up.format == QuantFormat::BF16 &&
+                 blk.mlp_up.weight == blk.mlp_gate.weight + block_blob_layout_.mlp_gate.weight_bytes &&
+                 ws.d_mup == ws.d_mgate + static_cast<size_t>(L_pad) * static_cast<size_t>(I) &&
+                 ws.d_wo > ws.d_q &&
+                 static_cast<size_t>(ws.d_wo - ws.d_q) >= static_cast<size_t>(L_pad) * static_cast<size_t>(I));
 
-            prof_begin("swiglu");
-            fused_swiglu_bf16(ws.d_mgate, ws.d_mup, ws.d_mgate, static_cast<size_t>(L_pad) * I, stream);
-            prof_end();
+            __nv_bfloat16* d_mlp_act = ws.d_mgate;
+            if (can_fuse_mlp_gu) {
+                prof_begin("gemm_mlp_gu");
+                if (!cublas_lt_.gemm_bf16(
+                        L_pad, 2 * I, H,
+                        ws.d_h, reinterpret_cast<const __nv_bfloat16*>(blk.mlp_gate.weight),
+                        ws.d_mgate, 1.0f, 0.0f, nullptr, stream, err_out)) {
+                    return false;
+                }
+                prof_end();
+                prof_begin("swiglu");
+                // Reuse dead [d_q .. d_aout] arena region (>= L_pad * I, before d_wo) as SwiGLU output.
+                fused_swiglu_packed_bf16(ws.d_mgate, ws.d_q, L_pad, I, stream);
+                d_mlp_act = ws.d_q;
+                prof_end();
+            } else {
+                prof_begin("gemm_mlp_gu");
+                if (!linear_bf16_in(L_pad, ws.d_h, blk.mlp_gate, ws.d_dequant_w, ws.d_mgate, stream, err_out)) return false;
+                if (!linear_bf16_in(L_pad, ws.d_h, blk.mlp_up,   ws.d_dequant_w, ws.d_mup,   stream, err_out)) return false;
+                prof_end();
+                prof_begin("swiglu");
+                fused_swiglu_bf16(ws.d_mgate, ws.d_mup, ws.d_mgate, static_cast<size_t>(L_pad) * I, stream);
+                prof_end();
+            }
             prof_begin("gemm_mlp_down");
-            if (!linear_bf16_in(L_pad, ws.d_mgate, blk.mlp_down, ws.d_dequant_w, ws.d_wo, stream, err_out)) return false;
+            if (!linear_bf16_in(L_pad, d_mlp_act, blk.mlp_down, ws.d_dequant_w, ws.d_wo, stream, err_out)) return false;
             prof_end();
             prof_begin("gated_residual");
             fused_gated_residual_bf16(ws.d_x, postgate, ws.d_wo, ws.d_x, L_pad, H, true, stream);
