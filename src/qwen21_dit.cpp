@@ -159,6 +159,46 @@ QwenImage21RopeIds build_qwen21_t2i_rope_ids(int text_len, int h_lat, int w_lat)
     return ids;
 }
 
+QwenImage21RopeIds build_qwen21_i2i_rope_ids(
+    const std::vector<QwenImage21PrefixSegment>& prefix_segments,
+    int target_h_lat,
+    int target_w_lat) {
+    QwenImage21RopeIds ids;
+    int position = 0;
+    for (const auto& seg : prefix_segments) {
+        if (seg.is_text) {
+            const int len = seg.end - seg.start;
+            for (int i = 0; i < len; ++i) {
+                ids.frame.push_back(position);
+                ids.height.push_back(position);
+                ids.width.push_back(position);
+                ++position;
+            }
+        } else {
+            const int h_start = -(seg.img_h - seg.img_h / 2);
+            const int w_start = -(seg.img_w - seg.img_w / 2);
+            for (int y = 0; y < seg.img_h; ++y) {
+                for (int x = 0; x < seg.img_w; ++x) {
+                    ids.frame.push_back(position);
+                    ids.height.push_back(h_start + y);
+                    ids.width.push_back(w_start + x);
+                }
+            }
+            position += std::max(seg.img_h, seg.img_w);
+        }
+    }
+    const int th_start = -(target_h_lat - target_h_lat / 2);
+    const int tw_start = -(target_w_lat - target_w_lat / 2);
+    for (int y = 0; y < target_h_lat; ++y) {
+        for (int x = 0; x < target_w_lat; ++x) {
+            ids.frame.push_back(position);
+            ids.height.push_back(th_start + y);
+            ids.width.push_back(tw_start + x);
+        }
+    }
+    return ids;
+}
+
 bool QwenImage21DitModel::bind(const ShardedSafetensors& st, std::string* err_out) {
     bound_ = false;
     bound_tensor_count_ = 0;

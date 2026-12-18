@@ -547,11 +547,11 @@ bool QwenImage21DitEngine::load(
         return false;
     }
 
-    // Plan WDDM-safe resident block count
+    // Plan WDDM-safe resident block count (account for already-allocated workspace & resident misc)
     budget_.refresh(nullptr);
-    // Reserve ~256 MiB extra for FlashAttention K/V pre-tile scratch + CUDA context
-    const size_t avail_for_blocks = (budget_.usable_bytes() > 256ULL * 1024ULL * 1024ULL)
-                                        ? (budget_.usable_bytes() - 256ULL * 1024ULL * 1024ULL)
+    const size_t overhead_bytes = 384ULL * 1024ULL * 1024ULL;
+    const size_t avail_for_blocks = (budget_.usable_bytes() > overhead_bytes)
+                                        ? (budget_.usable_bytes() - overhead_bytes)
                                         : 0ULL;
     const int total_layers = model_.config().num_layers;
     int res_blocks = 0;
@@ -619,6 +619,7 @@ bool QwenImage21DitEngine::run_block(
     int seq_m,
     int prefix_len,
     bool is_prefill,
+    const std::vector<QwenImage21PrefixSegment>& prefix_segments,
     const __nv_bfloat16* d_mod_real,
     const __nv_bfloat16* d_mod_zero,
     const float* d_rope_cos,
@@ -682,8 +683,19 @@ bool QwenImage21DitEngine::run_block(
             cudaMemcpyAsync(layer_cache_k, d_k_, kv_prefix_bytes, cudaMemcpyDeviceToDevice, stream);
             cudaMemcpyAsync(layer_cache_v, d_v_, kv_prefix_bytes, cudaMemcpyDeviceToDevice, stream);
 
-            // Text prefix: strictly causal self-attention over [0, prefix_len)
-            flash_attn_rect_bf16(d_q_, d_k_, d_v_, d_attn_out_, 1, prefix_len, prefix_len, H, H, 128, true, 0.0f, stream);
+            // Multi-segment Block-Causal attention:
+            //   - Text segments: causal over [0, end) with causal_q_offset = start
+            //   - Condition image segments: bidirectional over [0, end)
+            for (const auto& seg : prefix_segments) {
+                const int seg_len = seg.end - seg.start;
+                if (seg_len <= 0) continue;
+                flash_attn_rect_bf16(
+                    d_q_ + static_cast<size_t>(seg.start) * D,
+                    d_k_, d_v_,
+                    d_attn_out_ + static_cast<size_t>(seg.start) * D,
+                    1, seg_len, seg.end, H, H, 128,
+                    seg.is_text, 0.0f, stream, seg.is_text ? seg.start : 0);
+            }
         }
         // Target image: bidirectional over image + attends to all prefix tokens
         const int img_len = seq_m - prefix_len;
@@ -691,7 +703,7 @@ bool QwenImage21DitEngine::run_block(
             d_q_ + static_cast<size_t>(prefix_len) * D,
             d_k_, d_v_,
             d_attn_out_ + static_cast<size_t>(prefix_len) * D,
-            1, img_len, seq_m, H, H, 128, false, 0.0f, stream);
+            1, img_len, seq_m, H, H, 128, false, 0.0f, stream, 0);
     } else {
         // Prepend cached prefix K/V into d_k_[0..prefix_len) and d_v_[0..prefix_len)
         if (prefix_len > 0) {
@@ -699,7 +711,7 @@ bool QwenImage21DitEngine::run_block(
             cudaMemcpyAsync(d_v_, layer_cache_v, kv_prefix_bytes, cudaMemcpyDeviceToDevice, stream);
         }
         // Target image attends to full [cached_prefix, target]
-        flash_attn_rect_bf16(d_q_, d_k_, d_v_, d_attn_out_, 1, seq_m, prefix_len + seq_m, H, H, 128, false, 0.0f, stream);
+        flash_attn_rect_bf16(d_q_, d_k_, d_v_, d_attn_out_, 1, seq_m, prefix_len + seq_m, H, H, 128, false, 0.0f, stream, 0);
     }
 
     // 5. Attention output projection + tanh-gated residual
@@ -741,6 +753,22 @@ bool QwenImage21DitEngine::denoise_t2i(
     const std::vector<float>& custom_sigmas,
     QwenImage21DenoiseStats* stats_out,
     std::string* err_out) {
+    std::vector<uint8_t> empty_mask(static_cast<size_t>(text_len), 0);
+    return denoise_i2i(d_prompt_embeds_bf16, text_len, empty_mask, {}, width, height,
+                       h_latents_nchw_f32, custom_sigmas, stats_out, err_out);
+}
+
+bool QwenImage21DitEngine::denoise_i2i(
+    const void* d_vlm_embeds_bf16,
+    int vlm_seq_len,
+    const std::vector<uint8_t>& vlm_img_mask,
+    const std::vector<QwenImage21RefLatent>& ref_latents,
+    int width,
+    int height,
+    float* h_latents_nchw_f32,
+    const std::vector<float>& custom_sigmas,
+    QwenImage21DenoiseStats* stats_out,
+    std::string* err_out) {
     if (!loaded_) {
         if (err_out) *err_out = "QwenImage21DitEngine is not loaded";
         return false;
@@ -750,15 +778,60 @@ bool QwenImage21DitEngine::denoise_t2i(
     const int h_lat = height / cfg.vae_spatial_scale;
     const int w_lat = width / cfg.vae_spatial_scale;
     const int L_img = h_lat * w_lat;
-    const int L_tot = text_len + L_img;
     const int D = cfg.hidden_size;
     const int C = cfg.in_channels;
 
-    if (!ensure_workspace(text_len, h_lat, w_lat, err_out)) return false;
+    // 1. Parse prefix segments from vlm_img_mask + ref_latents
+    //    Each contiguous run of 0s is a text segment; each ref_latents[r] consumes (h_r*w_r)/4 mask=1 slots
+    //    and expands to h_r*w_r image tokens in the joint sequence.
+    std::vector<QwenImage21PrefixSegment> prefix_segments;
+    struct TextCopyOp { int vlm_start; int prefix_start; int len; };
+    struct RefCopyOp { size_t ref_idx; int prefix_start; int len; };
+    std::vector<TextCopyOp> text_ops;
+    std::vector<RefCopyOp> ref_ops;
+
+    int prefix_len = 0;
+    size_t ref_cursor = 0;
+    int vlm_i = 0;
+    while (vlm_i < vlm_seq_len) {
+        if (vlm_i < static_cast<int>(vlm_img_mask.size()) && vlm_img_mask[static_cast<size_t>(vlm_i)] != 0) {
+            if (ref_cursor >= ref_latents.size()) {
+                if (err_out) *err_out = "vlm_img_mask has more image slots than ref_latents";
+                return false;
+            }
+            const auto& rl = ref_latents[ref_cursor];
+            const int img_toks = rl.h_lat * rl.w_lat;
+            const int expected_slots = img_toks / 4;
+            for (int s = 0; s < expected_slots; ++s) {
+                if (vlm_i + s >= vlm_seq_len || vlm_img_mask[static_cast<size_t>(vlm_i + s)] == 0) {
+                    if (err_out) *err_out = "vlm_img_mask slot count mismatch for ref image";
+                    return false;
+                }
+            }
+            prefix_segments.push_back(QwenImage21PrefixSegment{prefix_len, prefix_len + img_toks, false, rl.h_lat, rl.w_lat});
+            ref_ops.push_back(RefCopyOp{ref_cursor, prefix_len, img_toks});
+            prefix_len += img_toks;
+            vlm_i += expected_slots;
+            ++ref_cursor;
+        } else {
+            const int t_start = vlm_i;
+            while (vlm_i < vlm_seq_len &&
+                   (vlm_i >= static_cast<int>(vlm_img_mask.size()) || vlm_img_mask[static_cast<size_t>(vlm_i)] == 0)) {
+                ++vlm_i;
+            }
+            const int t_len = vlm_i - t_start;
+            prefix_segments.push_back(QwenImage21PrefixSegment{prefix_len, prefix_len + t_len, true, 0, 0});
+            text_ops.push_back(TextCopyOp{t_start, prefix_len, t_len});
+            prefix_len += t_len;
+        }
+    }
+
+    const int L_tot = prefix_len + L_img;
+    if (!ensure_workspace(prefix_len, h_lat, w_lat, err_out)) return false;
 
     const auto t_total_0 = std::chrono::steady_clock::now();
 
-    // 1. Pack host NCHW [64, h_lat, w_lat] -> [L_img, 64] and upload to d_lat_f32_
+    // 2. Pack host target NCHW [64, h_lat, w_lat] -> [L_img, 64] and upload to d_lat_f32_
     std::vector<float> h_lat_packed(static_cast<size_t>(L_img) * C);
     for (int p = 0; p < L_img; ++p) {
         for (int c = 0; c < C; ++c) {
@@ -772,31 +845,50 @@ bool QwenImage21DitEngine::denoise_t2i(
         return false;
     }
 
-    // 2. Precompute 3-axis RoPE cos/sin [L_tot, 64] once
-    const auto rope_ids = build_qwen21_t2i_rope_ids(text_len, h_lat, w_lat);
+    // 3. Precompute 3-axis RoPE cos/sin [L_tot, 64] once
+    const auto rope_ids = build_qwen21_i2i_rope_ids(prefix_segments, h_lat, w_lat);
     std::vector<float> h_cos, h_sin;
     build_q21_rope_tables_host(rope_ids, cfg.axes_dims_rope, cfg.rope_theta, h_cos, h_sin);
     cudaMemcpyAsync(d_rope_cos_, h_cos.data(), h_cos.size() * sizeof(float), cudaMemcpyHostToDevice, compute_stream_);
     cudaMemcpyAsync(d_rope_sin_, h_sin.data(), h_sin.size() * sizeof(float), cudaMemcpyHostToDevice, compute_stream_);
 
-    // 3. Project text embeddings once (only needed on Step 0 prefill):
-    //    txt_in: ZeroCenterRMSNorm -> in_layer -> GELU(tanh) -> out_layer
-    if (text_len > 0) {
-        q21_zero_center_rmsnorm_bf16_kernel<<<text_len, 256, 0, compute_stream_>>>(
-            static_cast<const __nv_bfloat16*>(d_prompt_embeds_bf16),
-            res_.txt_in_norm, d_xmod_, D, cfg.eps);
-        if (!cublas_.gemm_bf16(text_len, D, D, d_xmod_, res_.txt_in_layer, d_q_, 1.0f, 0.0f, nullptr, compute_stream_, err_out)) {
+    // 4. Build projected prefix [prefix_len, 4096] in d_txt_proj_ once (for Step 0):
+    //    - Text segments via txt_in
+    //    - Reference image segments via img_in
+    for (const auto& op : text_ops) {
+        const auto* src_vlm = static_cast<const __nv_bfloat16*>(d_vlm_embeds_bf16) + static_cast<size_t>(op.vlm_start) * D;
+        __nv_bfloat16* dst_pfx = d_txt_proj_ + static_cast<size_t>(op.prefix_start) * D;
+        q21_zero_center_rmsnorm_bf16_kernel<<<op.len, 256, 0, compute_stream_>>>(
+            src_vlm, res_.txt_in_norm, d_xmod_, D, cfg.eps);
+        if (!cublas_.gemm_bf16(op.len, D, D, d_xmod_, res_.txt_in_layer, d_q_, 1.0f, 0.0f, nullptr, compute_stream_, err_out)) {
             return false;
         }
-        const size_t txt_elems = static_cast<size_t>(text_len) * D;
-        q21_gelu_tanh_inplace_bf16_kernel<<<static_cast<int>((txt_elems + 255ULL) / 256ULL), 256, 0, compute_stream_>>>(
-            d_q_, txt_elems);
-        if (!cublas_.gemm_bf16(text_len, D, D, d_q_, res_.txt_out_layer, d_txt_proj_, 1.0f, 0.0f, nullptr, compute_stream_, err_out)) {
+        const size_t elems = static_cast<size_t>(op.len) * D;
+        q21_gelu_tanh_inplace_bf16_kernel<<<static_cast<int>((elems + 255ULL) / 256ULL), 256, 0, compute_stream_>>>(
+            d_q_, elems);
+        if (!cublas_.gemm_bf16(op.len, D, D, d_q_, res_.txt_out_layer, dst_pfx, 1.0f, 0.0f, nullptr, compute_stream_, err_out)) {
             return false;
         }
     }
+    for (const auto& op : ref_ops) {
+        const auto& rl = ref_latents[op.ref_idx];
+        std::vector<__nv_bfloat16> h_ref_bf16(static_cast<size_t>(op.len) * C);
+        for (int p = 0; p < op.len; ++p) {
+            for (int c = 0; c < C; ++c) {
+                h_ref_bf16[static_cast<size_t>(p) * C + c] = __float2bfloat16(rl.nchw_f32[static_cast<size_t>(c) * op.len + p]);
+            }
+        }
+        __nv_bfloat16* d_ref_tmp = nullptr;
+        cudaMalloc(&d_ref_tmp, h_ref_bf16.size() * sizeof(__nv_bfloat16));
+        cudaMemcpyAsync(d_ref_tmp, h_ref_bf16.data(), h_ref_bf16.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, compute_stream_);
+        __nv_bfloat16* dst_pfx = d_txt_proj_ + static_cast<size_t>(op.prefix_start) * D;
+        const bool ok = cublas_.gemm_bf16(op.len, D, C, d_ref_tmp, res_.img_in, dst_pfx, 1.0f, 0.0f, nullptr, compute_stream_, err_out);
+        cudaStreamSynchronize(compute_stream_);
+        cudaFree(d_ref_tmp);
+        if (!ok) return false;
+    }
 
-    // 4. Build sigma schedule (8 Turbo steps + terminal 0.0)
+    // 5. Build sigma schedule (8 Turbo steps + terminal 0.0)
     QwenImage21Scheduler sched;
     const auto sigmas = sched.build_sigmas(custom_sigmas);
     const int num_steps = static_cast<int>(sigmas.size()) - 1;
@@ -810,7 +902,6 @@ bool QwenImage21DitEngine::denoise_t2i(
         const float sigma_curr = sigmas[static_cast<size_t>(step)];
         const float sigma_next = sigmas[static_cast<size_t>(step + 1)];
 
-        // 4a. Timestep embedding & shared modulation: row 0 = sigma_curr, row 1 = 0.0 (for prefix on step 0)
         const int t_rows = is_prefill ? 2 : 1;
         __nv_bfloat16 h_tsin[512];
         fill_sinusoidal_timestep_bf16(sigma_curr, h_tsin);
@@ -835,47 +926,41 @@ bool QwenImage21DitEngine::denoise_t2i(
         const __nv_bfloat16* d_mod_real = d_mod_;
         const __nv_bfloat16* d_mod_zero = is_prefill ? (d_mod_ + 4 * D) : nullptr;
 
-        // 4b. Prepare input hidden states:
-        //     Step 0: d_h_ = [d_txt_proj_, img_in(latents)] (length L_tot)
-        //     Steps 1..7: d_h_ = img_in(latents) (length L_img)
         const size_t lat_elems = static_cast<size_t>(L_img) * C;
         q21_f32_to_bf16_kernel<<<static_cast<int>((lat_elems + 255ULL) / 256ULL), 256, 0, compute_stream_>>>(
             d_lat_f32_, d_lat_bf16_, lat_elems);
 
         const int seq_m = is_prefill ? L_tot : L_img;
-        __nv_bfloat16* img_h_dst = is_prefill ? (d_h_ + static_cast<size_t>(text_len) * D) : d_h_;
-        if (is_prefill && text_len > 0) {
-            cudaMemcpyAsync(d_h_, d_txt_proj_, static_cast<size_t>(text_len) * D * sizeof(__nv_bfloat16),
+        __nv_bfloat16* img_h_dst = is_prefill ? (d_h_ + static_cast<size_t>(prefix_len) * D) : d_h_;
+        if (is_prefill && prefix_len > 0) {
+            cudaMemcpyAsync(d_h_, d_txt_proj_, static_cast<size_t>(prefix_len) * D * sizeof(__nv_bfloat16),
                             cudaMemcpyDeviceToDevice, compute_stream_);
         }
         if (!cublas_.gemm_bf16(L_img, D, C, d_lat_bf16_, res_.img_in, img_h_dst, 1.0f, 0.0f, nullptr, compute_stream_, err_out)) {
             return false;
         }
 
-        const float* step_cos = is_prefill ? d_rope_cos_ : (d_rope_cos_ + static_cast<size_t>(text_len) * 64ULL);
-        const float* step_sin = is_prefill ? d_rope_sin_ : (d_rope_sin_ + static_cast<size_t>(text_len) * 64ULL);
+        const float* step_cos = is_prefill ? d_rope_cos_ : (d_rope_cos_ + static_cast<size_t>(prefix_len) * 64ULL);
+        const float* step_sin = is_prefill ? d_rope_sin_ : (d_rope_sin_ + static_cast<size_t>(prefix_len) * 64ULL);
 
-        // 4c. Execute 32 transformer blocks (resident first, then double-buffered streamed)
         const int total_layers = cfg.num_layers;
         const int first_stream = num_resident_blocks_;
         int pending_ring_slot = -1;
 
         if (first_stream < total_layers) {
             host_ring_.reset_sequence();
-            // Kick off background host pack for first streamed block while resident blocks run!
             pending_ring_slot = host_ring_.enqueue_fill(first_stream);
         }
 
         for (int i = 0; i < first_stream; ++i) {
             const uint8_t* blk_ptr = d_resident_blocks_ + static_cast<size_t>(i) * blk_layout_.total_bytes;
-            if (!run_block(blk_ptr, i, d_h_, seq_m, text_len, is_prefill,
+            if (!run_block(blk_ptr, i, d_h_, seq_m, prefix_len, is_prefill, prefix_segments,
                            d_mod_real, d_mod_zero, step_cos, step_sin, compute_stream_, err_out)) {
                 return false;
             }
         }
 
         if (first_stream < total_layers) {
-            // Prefetch first streamed block into GPU slot 0
             int cur_gpu_slot = 0;
             const uint8_t* h_ptr = host_ring_.wait_ready(pending_ring_slot, first_stream);
             if (!gpu_streamer_.prefetch_async(cur_gpu_slot, h_ptr, blk_layout_.total_bytes, err_out)) return false;
@@ -891,7 +976,7 @@ bool QwenImage21DitEngine::denoise_t2i(
                 }
 
                 const auto* d_blk = static_cast<const uint8_t*>(gpu_streamer_.acquire_for_compute(cur_gpu_slot, compute_stream_));
-                if (!run_block(d_blk, i, d_h_, seq_m, text_len, is_prefill,
+                if (!run_block(d_blk, i, d_h_, seq_m, prefix_len, is_prefill, prefix_segments,
                                d_mod_real, d_mod_zero, step_cos, step_sin, compute_stream_, err_out)) {
                     return false;
                 }
@@ -900,7 +985,6 @@ bool QwenImage21DitEngine::denoise_t2i(
             }
         }
 
-        // 4d. Final AdaLayerNormContinuous (scale-only) + proj_out on target image tokens
         if (!cublas_.gemm_bf16(1, D, D, d_temb_silu_, res_.norm_out_linear, d_scale_out_, 1.0f, 0.0f, nullptr, compute_stream_, err_out)) {
             return false;
         }
@@ -910,7 +994,6 @@ bool QwenImage21DitEngine::denoise_t2i(
             return false;
         }
 
-        // 4e. Euler step in FP32
         const float dt = sigma_next - sigma_curr;
         q21_euler_step_f32_kernel<<<static_cast<int>((lat_elems + 255ULL) / 256ULL), 256, 0, compute_stream_>>>(
             d_lat_f32_, d_vpred_bf16_, dt, lat_elems);
@@ -924,7 +1007,6 @@ bool QwenImage21DitEngine::denoise_t2i(
         else decode_ms_sum += ms;
     }
 
-    // 5. Copy denoised latents back to host and unpack [L_img, 64] -> NCHW [64, h_lat, w_lat]
     if (!check_cuda(cudaMemcpy(h_lat_packed.data(), d_lat_f32_,
                                h_lat_packed.size() * sizeof(float), cudaMemcpyDeviceToHost),
                     "download denoised latents", err_out)) {

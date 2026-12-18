@@ -44,7 +44,8 @@ void flash_attn_rect_bf16(
     int head_dim,
     bool causal = false,
     float scale = 0.0f,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    int causal_q_offset = 0);
 
 // Ultra-fast Blackwell sm_120 FP8 E4M3 FlashAttention-2 (PTX mma.sync.aligned.m16n8k32.f16.e4m3.e4m3.f16)
 // Same BF16 I/O layout as flash_attn_bf16; performs dynamic per-row Q and per-tile K/V FP8 quantization

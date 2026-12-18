@@ -234,7 +234,8 @@ __global__ void __launch_bounds__(kNumWarps * 32, (kNumWarps == 4 ? 2 : 1)) flas
     int num_kv_heads,
     int valid_kv_len,
     int num_kv_tiles,
-    float scale_log2e) {
+    float scale_log2e,
+    int causal_q_offset = 0) {
     constexpr int kBr = kNumWarps * 16;
     constexpr int kThreads = kNumWarps * 32;
     // Each 64x128 FP16 tile is 16384 bytes = 1024 chunks of 16 bytes -> 4 cp.async (8W) or 8 cp.async (4W) per thread!
@@ -312,7 +313,7 @@ __global__ void __launch_bounds__(kNumWarps * 32, (kNumWarps == 4 ? 2 : 1)) flas
 
     int kv_end = valid_kv_len;
     if constexpr (kCausal) {
-        const int max_q_in_cta = q_block_start + kBr;
+        const int max_q_in_cta = q_block_start + kBr + causal_q_offset;
         if (max_q_in_cta < kv_end) kv_end = max_q_in_cta;
     }
     const int n_tiles = (kv_end + kBc - 1) / kBc;
@@ -375,7 +376,7 @@ __global__ void __launch_bounds__(kNumWarps * 32, (kNumWarps == 4 ? 2 : 1)) flas
 
         // FP32 Online Softmax
         float s_acc[8][4];
-        const bool need_mask = (kv_start + kBc > valid_kv_len) || (kCausal && (kv_start + kBc > warp_q_start));
+        const bool need_mask = (kv_start + kBc > valid_kv_len) || (kCausal && (kv_start + kBc > warp_q_start + causal_q_offset));
         float m0_tile = -1e30f, m1_tile = -1e30f;
 
         if (!need_mask) {
@@ -431,12 +432,12 @@ __global__ void __launch_bounds__(kNumWarps * 32, (kNumWarps == 4 ? 2 : 1)) flas
                 const int kv_c0 = kv_start + nt * 8 + tid_in_grp * 2;
                 const int kv_c1 = kv_c0 + 1;
 
-                s_acc[nt][0] = (kv_c0 < valid_kv_len && (!kCausal || kv_c0 <= q_row0)) ? f0.x : -1e30f;
-                s_acc[nt][1] = (kv_c1 < valid_kv_len && (!kCausal || kv_c1 <= q_row0)) ? f0.y : -1e30f;
+                s_acc[nt][0] = (kv_c0 < valid_kv_len && (!kCausal || kv_c0 <= q_row0 + causal_q_offset)) ? f0.x : -1e30f;
+                s_acc[nt][1] = (kv_c1 < valid_kv_len && (!kCausal || kv_c1 <= q_row0 + causal_q_offset)) ? f0.y : -1e30f;
                 m0_tile = fmaxf(m0_tile, fmaxf(s_acc[nt][0], s_acc[nt][1]));
 
-                s_acc[nt][2] = (kv_c0 < valid_kv_len && (!kCausal || kv_c0 <= q_row1)) ? f1.x : -1e30f;
-                s_acc[nt][3] = (kv_c1 < valid_kv_len && (!kCausal || kv_c1 <= q_row1)) ? f1.y : -1e30f;
+                s_acc[nt][2] = (kv_c0 < valid_kv_len && (!kCausal || kv_c0 <= q_row1 + causal_q_offset)) ? f1.x : -1e30f;
+                s_acc[nt][3] = (kv_c1 < valid_kv_len && (!kCausal || kv_c1 <= q_row1 + causal_q_offset)) ? f1.y : -1e30f;
                 m1_tile = fmaxf(m1_tile, fmaxf(s_acc[nt][2], s_acc[nt][3]));
             }
             m0_tile = fmaxf(m0_tile, __shfl_xor_sync(0xFFFFFFFFu, m0_tile, 1));
@@ -698,7 +699,8 @@ __global__ void __launch_bounds__(kNumWarps * 32, (kNumWarps == 4 ? 3 : 2)) flas
     int num_kv_heads,
     int valid_kv_len,
     int num_kv_tiles,
-    float scale_log2e) {
+    float scale_log2e,
+    int causal_q_offset = 0) {
     constexpr int kBr = kNumWarps * 16;
     constexpr int kThreads = kNumWarps * 32;
     // Each 64x128 FP8 tile is ONLY 8192 bytes = 512 chunks of 16 bytes -> ONLY 2 cp.async (8W) or 4 cp.async (4W)!
@@ -805,7 +807,7 @@ __global__ void __launch_bounds__(kNumWarps * 32, (kNumWarps == 4 ? 3 : 2)) flas
 
     int kv_end = valid_kv_len;
     if constexpr (kCausal) {
-        const int max_q_in_cta = q_block_start + kBr;
+        const int max_q_in_cta = q_block_start + kBr + causal_q_offset;
         if (max_q_in_cta < kv_end) kv_end = max_q_in_cta;
     }
     const int n_tiles = (kv_end + kBc - 1) / kBc;
@@ -871,7 +873,7 @@ __global__ void __launch_bounds__(kNumWarps * 32, (kNumWarps == 4 ? 3 : 2)) flas
         const float sc0 = q_scale0_l2e * k_sc;
         const float sc1 = q_scale1_l2e * k_sc;
         float s_acc[8][4];
-        const bool need_mask = (kv_start + kBc > valid_kv_len) || (kCausal && (kv_start + kBc > warp_q_start));
+        const bool need_mask = (kv_start + kBc > valid_kv_len) || (kCausal && (kv_start + kBc > warp_q_start + causal_q_offset));
         float m0_tile = -1e30f, m1_tile = -1e30f;
 
         if (!need_mask) {
@@ -1214,7 +1216,8 @@ void flash_attn_rect_bf16(
     int head_dim,
     bool causal,
     float scale,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int causal_q_offset) {
     if (batch_size <= 0 || seq_len_q <= 0 || seq_len_kv <= 0 || num_q_heads <= 0) return;
     if (scale <= 0.0f) scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     if (head_dim != kHeadDim) return;
@@ -1241,10 +1244,10 @@ void flash_attn_rect_bf16(
         dim3 block(kNumWarps * 32);
         if (causal) {
             flash_attn_d128_fp16mma_tiled_kernel<true, kNumWarps><<<grid, block, 0, stream>>>(
-                q, d_k_f16, d_v_f16, out, seq_len_q, num_q_heads, num_kv_heads, seq_len_kv, num_kv_tiles, scale_log2e);
+                q, d_k_f16, d_v_f16, out, seq_len_q, num_q_heads, num_kv_heads, seq_len_kv, num_kv_tiles, scale_log2e, causal_q_offset);
         } else {
             flash_attn_d128_fp16mma_tiled_kernel<false, kNumWarps><<<grid, block, 0, stream>>>(
-                q, d_k_f16, d_v_f16, out, seq_len_q, num_q_heads, num_kv_heads, seq_len_kv, num_kv_tiles, scale_log2e);
+                q, d_k_f16, d_v_f16, out, seq_len_q, num_q_heads, num_kv_heads, seq_len_kv, num_kv_tiles, scale_log2e, 0);
         }
     } else {
         constexpr int kNumWarps = 4;
@@ -1253,10 +1256,10 @@ void flash_attn_rect_bf16(
         dim3 block(kNumWarps * 32);
         if (causal) {
             flash_attn_d128_fp16mma_tiled_kernel<true, kNumWarps><<<grid, block, 0, stream>>>(
-                q, d_k_f16, d_v_f16, out, seq_len_q, num_q_heads, num_kv_heads, seq_len_kv, num_kv_tiles, scale_log2e);
+                q, d_k_f16, d_v_f16, out, seq_len_q, num_q_heads, num_kv_heads, seq_len_kv, num_kv_tiles, scale_log2e, causal_q_offset);
         } else {
             flash_attn_d128_fp16mma_tiled_kernel<false, kNumWarps><<<grid, block, 0, stream>>>(
-                q, d_k_f16, d_v_f16, out, seq_len_q, num_q_heads, num_kv_heads, seq_len_kv, num_kv_tiles, scale_log2e);
+                q, d_k_f16, d_v_f16, out, seq_len_q, num_q_heads, num_kv_heads, seq_len_kv, num_kv_tiles, scale_log2e, 0);
         }
     }
 }

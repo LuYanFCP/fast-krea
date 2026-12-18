@@ -126,7 +126,25 @@ struct QwenImage21RopeIds {
     std::vector<int32_t> width;
 };
 
+struct QwenImage21PrefixSegment {
+    int start = 0;
+    int end = 0;
+    bool is_text = true;
+    int img_h = 0;
+    int img_w = 0;
+};
+
+struct QwenImage21RefLatent {
+    int h_lat = 0;
+    int w_lat = 0;
+    std::vector<float> nchw_f32; // [64, h_lat, w_lat]
+};
+
 QwenImage21RopeIds build_qwen21_t2i_rope_ids(int text_len, int h_lat, int w_lat);
+QwenImage21RopeIds build_qwen21_i2i_rope_ids(
+    const std::vector<QwenImage21PrefixSegment>& prefix_segments,
+    int target_h_lat,
+    int target_w_lat);
 
 // Qwen-Image-2.1 DiT schema binder & VRAM residency planner.
 class QwenImage21DitModel {
@@ -223,6 +241,23 @@ public:
         QwenImage21DenoiseStats* stats_out = nullptr,
         std::string* err_out = nullptr);
 
+    // Run full I2I (reference-image editing) flow-matching denoising loop with Block-Causal Prefix KV Cache:
+    // - d_vlm_embeds_bf16: [vlm_seq_len, 4096] BF16 from Qwen3-VL-8B multimodal prefill (post-drop)
+    // - vlm_img_mask: [vlm_seq_len] (1 at <|image_pad|> slots, 0 at text tokens)
+    // - ref_latents: VAE-encoded normalized reference latents (each 64xHxW, where H*W == 4 * slots_for_image)
+    // - h_latents_nchw_f32: [64, height/16, width/16] FP32 host buffer (in=noise, out=denoised)
+    bool denoise_i2i(
+        const void* d_vlm_embeds_bf16,
+        int vlm_seq_len,
+        const std::vector<uint8_t>& vlm_img_mask,
+        const std::vector<QwenImage21RefLatent>& ref_latents,
+        int width,
+        int height,
+        float* h_latents_nchw_f32,
+        const std::vector<float>& custom_sigmas = {},
+        QwenImage21DenoiseStats* stats_out = nullptr,
+        std::string* err_out = nullptr);
+
 private:
     struct BlockLayout {
         size_t norm_q = 0;
@@ -258,6 +293,7 @@ private:
         int seq_m,
         int prefix_len,
         bool is_prefill,
+        const std::vector<QwenImage21PrefixSegment>& prefix_segments,
         const __nv_bfloat16* d_mod_real,
         const __nv_bfloat16* d_mod_zero,
         const float* d_rope_cos,
