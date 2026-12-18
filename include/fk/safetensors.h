@@ -102,6 +102,44 @@ private:
     std::unordered_map<std::string, std::string> metadata_;
 };
 
+// Multi-shard (or single-file) Safetensors view.
+// Opens either a single `.safetensors` file or a directory of `*.safetensors` shards
+// and exposes unified tensor lookup + per-tensor shard resolution.
+class ShardedSafetensors {
+public:
+    ShardedSafetensors() = default;
+    ~ShardedSafetensors() = default;
+
+    ShardedSafetensors(const ShardedSafetensors&) = delete;
+    ShardedSafetensors& operator=(const ShardedSafetensors&) = delete;
+    ShardedSafetensors(ShardedSafetensors&&) noexcept = default;
+    ShardedSafetensors& operator=(ShardedSafetensors&&) noexcept = default;
+
+    // Open a single `.safetensors` file, or a directory containing `*.safetensors` shards.
+    bool open(const std::string& file_or_dir, std::string* err_out = nullptr);
+    bool open_shards(const std::vector<std::string>& shard_paths, std::string* err_out = nullptr);
+    void close() noexcept;
+
+    bool is_open() const noexcept { return !shards_.empty(); }
+    size_t num_shards() const noexcept { return shards_.size(); }
+    size_t tensor_count() const noexcept { return name_to_loc_.size(); }
+    uint64_t total_file_size() const noexcept;
+
+    const SafetensorsFile& shard(size_t idx) const { return shards_.at(idx); }
+    const TensorInfo* find(std::string_view name) const noexcept;
+    const uint8_t* data_ptr(std::string_view name) const noexcept;
+    const SafetensorsFile* file_for(std::string_view name) const noexcept;
+
+private:
+    struct TensorLoc {
+        size_t shard_idx = 0;
+        size_t tensor_idx = 0;
+    };
+
+    std::vector<SafetensorsFile> shards_;
+    std::unordered_map<std::string, TensorLoc> name_to_loc_;
+};
+
 // Lightweight writer helper (for unit tests and offline weight repacking/swizzling tools).
 struct TensorWriteSpec {
     std::string name;

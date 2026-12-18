@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -654,6 +655,97 @@ bool write_safetensors(
         return false;
     }
     return true;
+}
+
+bool ShardedSafetensors::open(const std::string& file_or_dir, std::string* err_out) {
+    close();
+    std::error_code ec;
+    const std::filesystem::path p(file_or_dir);
+    if (!std::filesystem::exists(p, ec)) {
+        if (err_out) *err_out = "Safetensors path does not exist: " + file_or_dir;
+        return false;
+    }
+
+    if (std::filesystem::is_regular_file(p, ec)) {
+        return open_shards({file_or_dir}, err_out);
+    }
+
+    if (std::filesystem::is_directory(p, ec)) {
+        std::vector<std::string> shard_paths;
+        for (const auto& entry : std::filesystem::directory_iterator(p, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file()) continue;
+            if (entry.path().extension() == ".safetensors") {
+                shard_paths.push_back(entry.path().string());
+            }
+        }
+        std::sort(shard_paths.begin(), shard_paths.end());
+        if (shard_paths.empty()) {
+            if (err_out) *err_out = "No .safetensors files found in directory: " + file_or_dir;
+            return false;
+        }
+        return open_shards(shard_paths, err_out);
+    }
+
+    if (err_out) *err_out = "Unsupported path type for safetensors: " + file_or_dir;
+    return false;
+}
+
+bool ShardedSafetensors::open_shards(const std::vector<std::string>& shard_paths, std::string* err_out) {
+    close();
+    if (shard_paths.empty()) {
+        if (err_out) *err_out = "ShardedSafetensors::open_shards called with empty shard list";
+        return false;
+    }
+
+    shards_.reserve(shard_paths.size());
+    for (size_t s = 0; s < shard_paths.size(); ++s) {
+        SafetensorsFile sf;
+        if (!sf.open(shard_paths[s], err_out)) {
+            close();
+            return false;
+        }
+        const auto& tensors = sf.tensors();
+        for (size_t ti = 0; ti < tensors.size(); ++ti) {
+            name_to_loc_[tensors[ti].name] = TensorLoc{s, ti};
+        }
+        shards_.push_back(std::move(sf));
+    }
+    return true;
+}
+
+void ShardedSafetensors::close() noexcept {
+    name_to_loc_.clear();
+    shards_.clear();
+}
+
+uint64_t ShardedSafetensors::total_file_size() const noexcept {
+    uint64_t total = 0;
+    for (const auto& sf : shards_) {
+        total += sf.file_size();
+    }
+    return total;
+}
+
+const TensorInfo* ShardedSafetensors::find(std::string_view name) const noexcept {
+    auto it = name_to_loc_.find(std::string(name));
+    if (it == name_to_loc_.end()) return nullptr;
+    const auto& loc = it->second;
+    return &shards_[loc.shard_idx].tensors()[loc.tensor_idx];
+}
+
+const uint8_t* ShardedSafetensors::data_ptr(std::string_view name) const noexcept {
+    auto it = name_to_loc_.find(std::string(name));
+    if (it == name_to_loc_.end()) return nullptr;
+    const auto& loc = it->second;
+    const auto& sf = shards_[loc.shard_idx];
+    return sf.data_ptr(sf.tensors()[loc.tensor_idx]);
+}
+
+const SafetensorsFile* ShardedSafetensors::file_for(std::string_view name) const noexcept {
+    auto it = name_to_loc_.find(std::string(name));
+    if (it == name_to_loc_.end()) return nullptr;
+    return &shards_[it->second.shard_idx];
 }
 
 } // namespace fk
