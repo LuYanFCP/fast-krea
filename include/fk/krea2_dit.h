@@ -560,6 +560,7 @@ private:
     };
 
     void pack_block_from_mmap(int blk_idx, uint8_t* h_blob) const noexcept;
+    bool read_tensor_unbuffered(const TensorInfo& ti, uint8_t* dst, size_t nbytes) const noexcept;
     StepWorkspace alloc_step_workspace(int L_img, int L_pad, bool need_dequant);
     bool emit_step_kernels(
         float* d_latent_f32,
@@ -600,6 +601,9 @@ private:
     PinnedHostBuffer pinned_stream_blocks_;
     PinnedRingStreamer pinned_ring_;
     bool use_pinned_ring_ = false;
+    int num_pagecache_blocks_ = 0; // First K streamed blocks stay hot in OS page cache; tail uses unbuffered I/O
+    void* direct_file_handle_ = nullptr; // Win32 HANDLE opened with FILE_FLAG_NO_BUFFERING
+    mutable uint8_t* direct_io_buf_ = nullptr; // 16 MiB 4KB-aligned bounce buffer for unbuffered reads
     AsyncWeightStreamer streamer_;
     DeviceResident dev_resident_;
     std::vector<DeviceBlock> dev_blocks_;

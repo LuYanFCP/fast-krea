@@ -294,6 +294,17 @@ void Krea2DitEngine::unload() noexcept {
     streamer_.destroy();
     pinned_stream_blocks_.free();
     stream_sf_.close();
+#ifdef _WIN32
+    if (direct_file_handle_) {
+        CloseHandle(static_cast<HANDLE>(direct_file_handle_));
+        direct_file_handle_ = nullptr;
+    }
+    if (direct_io_buf_) {
+        VirtualFree(direct_io_buf_, 0, MEM_RELEASE);
+        direct_io_buf_ = nullptr;
+    }
+#endif
+    num_pagecache_blocks_ = 0;
     use_pinned_ring_ = false;
     arena_.destroy();
     cublas_lt_.destroy();
@@ -942,6 +953,41 @@ bool Krea2DitEngine::load_weights(
             return false;
         }
         if (use_pinned_ring_) {
+            num_pagecache_blocks_ = S;
+#ifdef _WIN32
+            // Prevent OS page-cache LRU thrashing when streamed blocks exceed available physical RAM:
+            // keep the front K blocks hot in mmap page cache and read overflow tail blocks with
+            // FILE_FLAG_NO_BUFFERING so they never evict the hot front blocks.
+            MEMORYSTATUSEX ms_phys{};
+            ms_phys.dwLength = sizeof(ms_phys);
+            if (GlobalMemoryStatusEx(&ms_phys) && single_blk_bytes > 0) {
+                const size_t os_reserve =
+                    static_cast<size_t>(PinnedRingStreamer::kMaxSlots) * single_blk_bytes +
+                    2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB headroom for OS + working set
+                const size_t cache_budget =
+                    (ms_phys.ullAvailPhys > os_reserve) ? (static_cast<size_t>(ms_phys.ullAvailPhys) - os_reserve) : 0ULL;
+                const int fit_hot = static_cast<int>(cache_budget / single_blk_bytes);
+                if (fit_hot < S) {
+                    HANDLE h = CreateFileA(
+                        safetensors_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                        OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+                    if (h != INVALID_HANDLE_VALUE) {
+                        constexpr size_t kDirectBufBytes = 16ULL * 1024ULL * 1024ULL;
+                        void* buf = VirtualAlloc(nullptr, kDirectBufBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                        if (buf) {
+                            direct_file_handle_ = static_cast<void*>(h);
+                            direct_io_buf_ = static_cast<uint8_t*>(buf);
+                            num_pagecache_blocks_ = std::max(0, fit_hot);
+                            std::printf("  [PinnedRing] OS Page-Cache Guard: %d/%d streamed blocks hot in mmap, "
+                                        "%d tail blocks unbuffered (FILE_FLAG_NO_BUFFERING)\n",
+                                        num_pagecache_blocks_, S, S - num_pagecache_blocks_);
+                        } else {
+                            CloseHandle(h);
+                        }
+                    }
+                }
+            }
+#endif
             auto pack_cb = [this](int blk_idx, uint8_t* dst) {
                 this->pack_block_from_mmap(blk_idx, dst);
             };
@@ -1916,12 +1962,59 @@ Krea2DitEngine::StepWorkspace Krea2DitEngine::alloc_step_workspace(int L_img, in
     return ws;
 }
 
+bool Krea2DitEngine::read_tensor_unbuffered(const TensorInfo& ti, uint8_t* dst, size_t nbytes) const noexcept {
+#ifdef _WIN32
+    if (!direct_file_handle_ || !direct_io_buf_ || nbytes == 0) return false;
+    constexpr uint64_t kSector = 4096ULL;
+    constexpr size_t kBufBytes = 16ULL * 1024ULL * 1024ULL;
+    const uint64_t base_off = stream_sf_.data_section_offset() + ti.data_offset_start;
+    const uint64_t file_size = stream_sf_.file_size();
+
+    size_t done = 0;
+    while (done < nbytes) {
+        const uint64_t cur_off = base_off + static_cast<uint64_t>(done);
+        const uint64_t aligned_off = cur_off & ~(kSector - 1ULL);
+        const size_t lead = static_cast<size_t>(cur_off - aligned_off);
+        const size_t rem = nbytes - done;
+        const size_t max_payload = kBufBytes - lead;
+        const size_t want_payload = std::min(rem, max_payload);
+        const uint64_t raw_end = cur_off + static_cast<uint64_t>(want_payload);
+        uint64_t aligned_end = (raw_end + kSector - 1ULL) & ~(kSector - 1ULL);
+        if (aligned_end > file_size) {
+            aligned_end = (file_size + kSector - 1ULL) & ~(kSector - 1ULL);
+        }
+        const DWORD to_read = static_cast<DWORD>(std::min<uint64_t>(aligned_end - aligned_off, kBufBytes));
+
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(aligned_off & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>((aligned_off >> 32) & 0xFFFFFFFFULL);
+        DWORD got = 0;
+        if (!ReadFile(static_cast<HANDLE>(direct_file_handle_), direct_io_buf_, to_read, &got, &ov)) {
+            return false;
+        }
+        if (got < lead + want_payload) {
+            return false;
+        }
+        std::memcpy(dst + done, direct_io_buf_ + lead, want_payload);
+        done += want_payload;
+    }
+    return true;
+#else
+    (void)ti; (void)dst; (void)nbytes;
+    return false;
+#endif
+}
+
 void Krea2DitEngine::pack_block_from_mmap(int blk_idx, uint8_t* h_blob) const noexcept {
     const Krea2BlockDesc& b = blocks_[static_cast<size_t>(blk_idx)];
     const BlockScalarScales& sc = block_scales_[static_cast<size_t>(blk_idx)];
+    const bool use_direct = (direct_file_handle_ != nullptr) &&
+                            (blk_idx >= num_resident_blocks_ + num_pagecache_blocks_);
     const auto pack_lo = [&](const LinearWeightDesc& d, const LinearBlobOffsets& lo, float w_sc) {
         const TensorInfo* tw = stream_sf_.find(d.weight_name);
-        std::memcpy(h_blob + lo.weight_off, stream_sf_.data_ptr(*tw), lo.weight_bytes);
+        if (!use_direct || !read_tensor_unbuffered(*tw, h_blob + lo.weight_off, lo.weight_bytes)) {
+            std::memcpy(h_blob + lo.weight_off, stream_sf_.data_ptr(*tw), lo.weight_bytes);
+        }
         if (d.format == QuantFormat::NVFP4) {
             const TensorInfo* ts = stream_sf_.find(d.scale_name);
             const size_t s_lin_nb = static_cast<size_t>(ts->nbytes());
