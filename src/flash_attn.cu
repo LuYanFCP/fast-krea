@@ -1201,6 +1201,66 @@ void flash_attn_bf16(
     }
 }
 
+void flash_attn_rect_bf16(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    __nv_bfloat16* out,
+    int batch_size,
+    int seq_len_q,
+    int seq_len_kv,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    bool causal,
+    float scale,
+    cudaStream_t stream) {
+    if (batch_size <= 0 || seq_len_q <= 0 || seq_len_kv <= 0 || num_q_heads <= 0) return;
+    if (scale <= 0.0f) scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    if (head_dim != kHeadDim) return;
+
+    const int num_kv_tiles = (seq_len_kv + kBc - 1) / kBc;
+    const size_t tile_bytes = static_cast<size_t>(batch_size) * num_kv_heads * num_kv_tiles * kBc * kHeadDim * sizeof(__half);
+    uint8_t* scratch = get_attn_scratch().ensure(tile_bytes * 2ULL);
+    if (!scratch) return;
+
+    __half* d_k_f16 = reinterpret_cast<__half*>(scratch);
+    __half* d_v_f16 = reinterpret_cast<__half*>(scratch + tile_bytes);
+
+    dim3 prep_grid(num_kv_tiles, num_kv_heads, batch_size);
+    prep_kv_bf16_to_f16_swizzled_kernel<<<prep_grid, 256, 0, stream>>>(
+        k, v, d_k_f16, d_v_f16, seq_len_kv, num_kv_heads, seq_len_kv, num_kv_tiles);
+
+    constexpr float kLog2E = 1.4426950408889634f;
+    const float scale_log2e = scale * kLog2E;
+
+    if (seq_len_q >= 512) {
+        constexpr int kNumWarps = 8;
+        constexpr int kBr = kNumWarps * 16;
+        dim3 grid((seq_len_q + kBr - 1) / kBr, num_q_heads, batch_size);
+        dim3 block(kNumWarps * 32);
+        if (causal) {
+            flash_attn_d128_fp16mma_tiled_kernel<true, kNumWarps><<<grid, block, 0, stream>>>(
+                q, d_k_f16, d_v_f16, out, seq_len_q, num_q_heads, num_kv_heads, seq_len_kv, num_kv_tiles, scale_log2e);
+        } else {
+            flash_attn_d128_fp16mma_tiled_kernel<false, kNumWarps><<<grid, block, 0, stream>>>(
+                q, d_k_f16, d_v_f16, out, seq_len_q, num_q_heads, num_kv_heads, seq_len_kv, num_kv_tiles, scale_log2e);
+        }
+    } else {
+        constexpr int kNumWarps = 4;
+        constexpr int kBr = kNumWarps * 16;
+        dim3 grid((seq_len_q + kBr - 1) / kBr, num_q_heads, batch_size);
+        dim3 block(kNumWarps * 32);
+        if (causal) {
+            flash_attn_d128_fp16mma_tiled_kernel<true, kNumWarps><<<grid, block, 0, stream>>>(
+                q, d_k_f16, d_v_f16, out, seq_len_q, num_q_heads, num_kv_heads, seq_len_kv, num_kv_tiles, scale_log2e);
+        } else {
+            flash_attn_d128_fp16mma_tiled_kernel<false, kNumWarps><<<grid, block, 0, stream>>>(
+                q, d_k_f16, d_v_f16, out, seq_len_q, num_q_heads, num_kv_heads, seq_len_kv, num_kv_tiles, scale_log2e);
+        }
+    }
+}
+
 void flash_attn_fp8_bf16(
     const __nv_bfloat16* q,
     const __nv_bfloat16* k,

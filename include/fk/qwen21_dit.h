@@ -167,4 +167,151 @@ private:
     bool bound_ = false;
 };
 
+struct QwenImage21DenoiseStats {
+    double load_ms = 0.0;
+    double step0_prefill_ms = 0.0;
+    double decode_steps_avg_ms = 0.0;
+    double total_denoise_ms = 0.0;
+    int num_steps = 0;
+    int num_resident_blocks = 0;
+    int num_streamed_blocks = 0;
+    size_t peak_vram_bytes = 0;
+};
+
+// Full CUDA execution engine for Qwen-Image-2.1-Turbo T2I denoising.
+// Supports:
+// - 100% ResidentAll (32/32 BF16 blocks at 1024x1024 on 16GB RTX 5080)
+// - Hybrid Resident + PinnedRingStreamer + AsyncWeightStreamer (e.g. 27+5 at 2048x2048)
+// - Block-causal prefill on Step 0 + Prefix KV Cache on Steps 1..7
+class QwenImage21DitEngine {
+public:
+    QwenImage21DitEngine() = default;
+    ~QwenImage21DitEngine();
+
+    QwenImage21DitEngine(const QwenImage21DitEngine&) = delete;
+    QwenImage21DitEngine& operator=(const QwenImage21DitEngine&) = delete;
+
+    // Load sharded or single-file DiT checkpoint with WDDM-safe VRAM planning for (height, width, max_text_len).
+    // Pass max_resident_blocks >= 0 to cap resident blocks explicitly (-1 = auto from WddmVramBudget).
+    bool load(
+        const std::string& dit_file_or_dir,
+        int width,
+        int height,
+        int max_text_len = 512,
+        int max_resident_blocks = -1,
+        std::string* err_out = nullptr);
+
+    void unload() noexcept;
+
+    bool is_loaded() const noexcept { return loaded_; }
+    const QwenImage21DitModel& model() const noexcept { return model_; }
+    int num_resident_blocks() const noexcept { return num_resident_blocks_; }
+    int num_streamed_blocks() const noexcept { return model_.config().num_layers - num_resident_blocks_; }
+    double last_load_ms() const noexcept { return last_load_ms_; }
+
+    // Run full T2I flow-matching denoising loop:
+    // - d_prompt_embeds_bf16: [text_len, 4096] BF16 on GPU (from Qwen3-VL-8B LastLayerPreNorm)
+    // - h_latents_nchw_f32: [64, h_lat, w_lat] FP32 host buffer (input = initial Gaussian noise, output = denoised latent)
+    // - custom_sigmas: empty -> default 8-step Turbo schedule from model_index.json
+    bool denoise_t2i(
+        const void* d_prompt_embeds_bf16,
+        int text_len,
+        int width,
+        int height,
+        float* h_latents_nchw_f32,
+        const std::vector<float>& custom_sigmas = {},
+        QwenImage21DenoiseStats* stats_out = nullptr,
+        std::string* err_out = nullptr);
+
+private:
+    struct BlockLayout {
+        size_t norm_q = 0;
+        size_t norm_k = 0;
+        size_t to_q = 0;
+        size_t to_k = 0;
+        size_t to_v = 0;
+        size_t to_out = 0;
+        size_t mlp_gate = 0;
+        size_t mlp_proj = 0;
+        size_t mlp_out = 0;
+        size_t total_bytes = 0;
+    };
+
+    struct ResidentPtrs {
+        const __nv_bfloat16* img_in = nullptr;
+        const __nv_bfloat16* txt_in_norm = nullptr;
+        const __nv_bfloat16* txt_in_layer = nullptr;
+        const __nv_bfloat16* txt_out_layer = nullptr;
+        const __nv_bfloat16* time_linear_1 = nullptr;
+        const __nv_bfloat16* time_linear_2 = nullptr;
+        const __nv_bfloat16* modulation_1 = nullptr;
+        const __nv_bfloat16* norm_out_linear = nullptr;
+        const __nv_bfloat16* proj_out = nullptr;
+    };
+
+    void pack_block_to_host(int blk_idx, uint8_t* dst) const;
+    bool ensure_workspace(int text_len, int h_lat, int w_lat, std::string* err_out);
+    bool run_block(
+        const uint8_t* d_blk_base,
+        int layer_idx,
+        __nv_bfloat16* d_h,
+        int seq_m,
+        int prefix_len,
+        bool is_prefill,
+        const __nv_bfloat16* d_mod_real,
+        const __nv_bfloat16* d_mod_zero,
+        const float* d_rope_cos,
+        const float* d_rope_sin,
+        cudaStream_t stream,
+        std::string* err_out);
+
+    ShardedSafetensors st_;
+    QwenImage21DitModel model_;
+    CublasLtEngine cublas_;
+    WddmVramBudget budget_;
+    BlockLayout blk_layout_;
+    ResidentPtrs res_;
+
+    uint8_t* d_resident_misc_ = nullptr;
+    uint8_t* d_resident_blocks_ = nullptr;
+    int num_resident_blocks_ = 0;
+    size_t resident_vram_bytes_ = 0;
+
+    AsyncWeightStreamer gpu_streamer_;
+    PinnedRingStreamer host_ring_;
+
+    // Reusable activation & KV-cache workspace
+    uint8_t* d_workspace_ = nullptr;
+    size_t workspace_bytes_ = 0;
+    int ws_max_text_ = 0;
+    int ws_max_img_ = 0;
+
+    // Sub-pointers into d_workspace_
+    __nv_bfloat16* d_h_ = nullptr;           // [L_total, 4096]
+    __nv_bfloat16* d_xmod_ = nullptr;        // [L_total, 4096]
+    __nv_bfloat16* d_q_ = nullptr;           // [L_total, 4096]
+    __nv_bfloat16* d_k_ = nullptr;           // [L_total, 4096]
+    __nv_bfloat16* d_v_ = nullptr;           // [L_total, 4096]
+    __nv_bfloat16* d_attn_out_ = nullptr;    // [L_total, 4096]
+    __nv_bfloat16* d_mlp_gate_ = nullptr;    // [L_total, 12288]
+    __nv_bfloat16* d_mlp_up_ = nullptr;      // [L_total, 12288]
+    __nv_bfloat16* d_kv_cache_k_ = nullptr;  // [32, L_txt, 4096]
+    __nv_bfloat16* d_kv_cache_v_ = nullptr;  // [32, L_txt, 4096]
+    __nv_bfloat16* d_txt_proj_ = nullptr;    // [L_txt, 4096]
+    __nv_bfloat16* d_lat_bf16_ = nullptr;    // [L_img, 64]
+    __nv_bfloat16* d_vpred_bf16_ = nullptr;  // [L_img, 64]
+    float* d_lat_f32_ = nullptr;             // [L_img, 64]
+    __nv_bfloat16* d_t_sin_ = nullptr;       // [2, 256]
+    __nv_bfloat16* d_temb_ = nullptr;        // [2, 4096]
+    __nv_bfloat16* d_temb_silu_ = nullptr;   // [2, 4096]
+    __nv_bfloat16* d_mod_ = nullptr;         // [2, 16384]
+    __nv_bfloat16* d_scale_out_ = nullptr;   // [4096]
+    float* d_rope_cos_ = nullptr;            // [L_total, 64]
+    float* d_rope_sin_ = nullptr;            // [L_total, 64]
+
+    cudaStream_t compute_stream_ = nullptr;
+    double last_load_ms_ = 0.0;
+    bool loaded_ = false;
+};
+
 } // namespace fk

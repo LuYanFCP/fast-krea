@@ -29,6 +29,23 @@ void flash_attn_bf16(
     float scale = 0.0f,
     cudaStream_t stream = nullptr);
 
+// Rectangular FlashAttention-2 where Q has length `seq_len_q` and K/V have length `seq_len_kv`
+// (used by Qwen-Image-2.1 block-causal prefill and KV-cached decode).
+void flash_attn_rect_bf16(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    __nv_bfloat16* out,
+    int batch_size,
+    int seq_len_q,
+    int seq_len_kv,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    bool causal = false,
+    float scale = 0.0f,
+    cudaStream_t stream = nullptr);
+
 // Ultra-fast Blackwell sm_120 FP8 E4M3 FlashAttention-2 (PTX mma.sync.aligned.m16n8k32.f16.e4m3.e4m3.f16)
 // Same BF16 I/O layout as flash_attn_bf16; performs dynamic per-row Q and per-tile K/V FP8 quantization
 // inside shared memory with FP32 online softmax and FP32 running output accumulation.

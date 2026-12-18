@@ -74,6 +74,7 @@ add_library(fast_krea_core STATIC
     src/flash_attn.cu
     src/krea2_dit.cpp
     src/qwen21_dit.cpp
+    src/qwen21_dit_cuda.cu
     src/qwen3_tokenizer.cpp
     src/qwen3_encoder.cu
     src/qwen_vae.cu

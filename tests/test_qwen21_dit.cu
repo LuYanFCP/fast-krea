@@ -2,9 +2,13 @@
 #include "fk/qwen21_dit.h"
 #include "fk/safetensors.h"
 
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -86,5 +90,59 @@ int main() {
                 static_cast<double>(plan.pinned_host_bytes) / (1024.0 * 1024.0 * 1024.0));
         }
     }
+
+    // 5. Live 8-step 1024x1024 T2I denoising smoke test on RTX 5080 (real BF16 weights!)
+    st.close();
+    fk::QwenImage21DitEngine engine;
+    if (!engine.load(dit_dir, 1024, 1024, 64, -1, &err)) {
+        std::fprintf(stderr, "[FAIL] QwenImage21DitEngine::load: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("[PASS] Loaded QwenImage21DitEngine in %.1f ms (resident=%d, streamed=%d)\n",
+        engine.last_load_ms(), engine.num_resident_blocks(), engine.num_streamed_blocks());
+
+    const int text_len = 24;
+    const int h_lat = 64, w_lat = 64, C = 64;
+    std::mt19937 rng(42);
+    std::normal_distribution<float> norm(0.0f, 1.0f);
+
+    std::vector<__nv_bfloat16> h_prompt(static_cast<size_t>(text_len) * 4096);
+    for (auto& v : h_prompt) v = __float2bfloat16(norm(rng) * 2.0f);
+    void* d_prompt = nullptr;
+    cudaMalloc(&d_prompt, h_prompt.size() * sizeof(__nv_bfloat16));
+    cudaMemcpy(d_prompt, h_prompt.data(), h_prompt.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+
+    std::vector<float> h_latents(static_cast<size_t>(C) * h_lat * w_lat);
+    for (auto& v : h_latents) v = norm(rng);
+
+    fk::QwenImage21DenoiseStats stats{};
+    if (!engine.denoise_t2i(d_prompt, text_len, 1024, 1024, h_latents.data(), {}, &stats, &err)) {
+        std::fprintf(stderr, "[FAIL] denoise_t2i: %s\n", err.c_str());
+        cudaFree(d_prompt);
+        return 1;
+    }
+    cudaFree(d_prompt);
+
+    size_t nan_cnt = 0;
+    double sum_sq = 0.0;
+    float max_abs = 0.0f;
+    for (float v : h_latents) {
+        if (!std::isfinite(v)) ++nan_cnt;
+        else {
+            sum_sq += static_cast<double>(v) * v;
+            max_abs = std::max(max_abs, std::fabs(v));
+        }
+    }
+    const double rms = std::sqrt(sum_sq / static_cast<double>(h_latents.size()));
+    std::printf("[PASS] 8-step 1024x1024 T2I denoise: step0=%.1f ms, decode_avg=%.1f ms, total=%.1f ms, "
+                "peak_vram=%.2f GiB, nan=%zu, rms=%.4f, max_abs=%.4f\n",
+        stats.step0_prefill_ms, stats.decode_steps_avg_ms, stats.total_denoise_ms,
+        static_cast<double>(stats.peak_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+        nan_cnt, rms, max_abs);
+
+    if (!check(nan_cnt == 0, "Zero NaN/Inf in denoised latents")) return 1;
+    if (!check(rms > 0.05 && rms < 100.0, "Denoised latent RMS in sane range")) return 1;
+
+    engine.unload();
     return 0;
 }
