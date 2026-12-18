@@ -9,7 +9,7 @@ Running the full **24.48 GiB** `krea2_turbo_bf16.safetensors` DiT checkpoint on 
 
 ## Architecture Overview
 
-![fast-krea BF16 Async Offload & Compute-Transfer Overlap Pipeline](images/bf16_offload_pipeline.jpg)
+![fast-krea BF16 Async Offload & Compute-Transfer Overlap Pipeline](images/bf16_offload_pipeline.svg)
 
 `fast-krea` replaces the full-model host pinned copy with a **three-stage pipeline** (`PinnedRingStreamer` in [memory.h](../include/fk/memory.h) / [memory.cpp](../src/memory.cpp) + [krea2_dit.cpp](../src/krea2_dit.cpp)):
 

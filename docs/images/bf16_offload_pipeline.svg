@@ -1,0 +1,194 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 660" width="1160" height="660" font-family="Segoe UI, Helvetica Neue, Arial, sans-serif">
+  <defs>
+    <style>
+      .sans { font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif; }
+      .mono { font-family: Consolas, Menlo, "Courier New", monospace; }
+    </style>
+    <filter id="sh" x="-3%" y="-6%" width="106%" height="118%">
+      <feDropShadow dx="0" dy="2" stdDeviation="5" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-o" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#ea580c"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="1160" height="660" rx="16" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="44" y="46" class="sans" font-size="22" font-weight="600" fill="#0f172a">fast-krea BF16 Three-Stage Async Offload &amp; Overlap Pipeline</text>
+  <text x="44" y="70" class="sans" font-size="13" fill="#64748b">Lossless 24.5 GiB BF16 DiT on 16 GB WDDM GPU: Host Pinned RAM 14.5 GiB → 1.62 GiB (-89%), Cold Load 5×–7.5× Faster</text>
+
+  <!-- ==================== PART 1: SPATIAL VIEW ==================== -->
+  <text x="44" y="108" class="sans" font-size="14" font-weight="600" fill="#1e293b">1. Memory Hierarchy: Where Do the Weights Live? (828 MiB per BF16 Block)</text>
+
+  <!-- Card 1: Host mmap -->
+  <g filter="url(#sh)">
+    <rect x="44" y="122" width="312" height="156" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  </g>
+  <rect x="44" y="122" width="312" height="6" rx="3" fill="#64748b"/>
+  <text x="64" y="152" class="sans" font-size="14.5" font-weight="600" fill="#334155">1. Disk / Read-Only mmap</text>
+  <text x="64" y="173" class="sans" font-size="12" fill="#64748b">Full 24.5 GiB Checkpoint · Zero Pinned Copy</text>
+  <!-- Visual Memory Bar -->
+  <rect x="64" y="190" width="272" height="32" rx="6" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <rect x="64" y="190" width="272" height="32" rx="6" fill="#64748b" fill-opacity="0.16"/>
+  <text x="200" y="211" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#334155">28 Blocks (24.5 GiB · OS Page Cache)</text>
+  <text x="64" y="246" class="sans" font-size="12" fill="#475569">• Zero startup copy; 1 background CPU producer</text>
+  <text x="64" y="266" class="sans" font-size="12" fill="#059669" font-weight="600">• 0 GiB Windows commit charge</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="356" y1="200" x2="416" y2="200" stroke="#475569" stroke-width="2" marker-end="url(#arr)"/>
+  <text x="386" y="186" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#334155">memcpy</text>
+  <text x="386" y="218" text-anchor="middle" class="mono" font-size="11" fill="#64748b">~18 ms</text>
+
+  <!-- Card 2: 2-Slot Pinned Ring -->
+  <g filter="url(#sh)">
+    <rect x="424" y="122" width="300" height="156" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  </g>
+  <rect x="424" y="122" width="300" height="6" rx="3" fill="#0d9488"/>
+  <text x="444" y="152" class="sans" font-size="14.5" font-weight="600" fill="#0f766e">2. Host 2-Slot Pinned Ring</text>
+  <text x="444" y="173" class="sans" font-size="12" fill="#64748b">Only 2 Staging Slots · 89% Less Pinned RAM</text>
+  <!-- Visual 2 Slots -->
+  <rect x="444" y="190" width="124" height="32" rx="6" fill="#ccfbf1" stroke="#14b8a6"/>
+  <text x="506" y="211" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#0f766e">Pin 0 (828M)</text>
+  <rect x="580" y="190" width="124" height="32" rx="6" fill="#ccfbf1" stroke="#14b8a6"/>
+  <text x="642" y="211" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#0f766e">Pin 1 (828M)</text>
+  <text x="444" y="246" class="sans" font-size="12" fill="#475569">• Fixed 1.62 GiB (auto 1-slot fallback)</text>
+  <text x="444" y="266" class="sans" font-size="12" fill="#0f766e" font-weight="600">• Ping-pong: DMA reads Pin0 while CPU fills Pin1</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="724" y1="200" x2="788" y2="200" stroke="#475569" stroke-width="2" marker-end="url(#arr)"/>
+  <text x="756" y="186" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#1d4ed8">PCIe 5.0</text>
+  <text x="756" y="218" text-anchor="middle" class="mono" font-size="11" fill="#64748b">~26 ms</text>
+
+  <!-- Card 3: GPU VRAM -->
+  <g filter="url(#sh)">
+    <rect x="796" y="122" width="320" height="156" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  </g>
+  <rect x="796" y="122" width="320" height="6" rx="3" fill="#10b981"/>
+  <text x="816" y="152" class="sans" font-size="14.5" font-weight="600" fill="#047857">3. GPU VRAM (16 GB WDDM)</text>
+  <text x="816" y="173" class="sans" font-size="12" fill="#64748b">Resident Hot Blocks + 2-Slot Ping-Pong Arena</text>
+  <!-- Visual VRAM Layout Bar -->
+  <rect x="816" y="190" width="144" height="32" rx="6" fill="#10b981"/>
+  <text x="888" y="211" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#ffffff">Resident R=12</text>
+  <rect x="966" y="190" width="60" height="32" rx="6" fill="#2563eb"/>
+  <text x="996" y="211" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#ffffff">S0|S1</text>
+  <rect x="1032" y="190" width="64" height="32" rx="6" fill="#e2e8f0"/>
+  <text x="1064" y="211" text-anchor="middle" class="sans" font-size="10.5" fill="#475569">Arena/OS</text>
+  <text x="816" y="246" class="sans" font-size="12" fill="#475569">• Ping-pong slots S0 / S1 use only 1.66 GiB</text>
+  <text x="816" y="266" class="sans" font-size="12" fill="#047857" font-weight="600">• BF16 compute 51–112 ms ≫ 26 ms H2D DMA</text>
+
+  <!-- ==================== PART 2: TEMPORAL VIEW ==================== -->
+  <text x="44" y="318" class="sans" font-size="14" font-weight="600" fill="#1e293b">2. Synchronized Pipeline View: What Are CPU, PCIe, and GPU Doing at Each Beat? (R = 12, S = 16)</text>
+
+  <g filter="url(#sh)">
+    <rect x="44" y="332" width="1072" height="278" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  </g>
+
+  <!-- Synchronized Beat Column Headers -->
+  <rect x="44" y="332" width="1072" height="36" rx="12" fill="#f1f5f9"/>
+  <rect x="44" y="356" width="1072" height="12" fill="#f1f5f9"/>
+
+  <text x="118" y="355" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#475569">Engine / Stream</text>
+  <text x="278" y="355" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#334155">Beat t0 (Resident)</text>
+  <text x="458" y="355" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#334155">Beat t1 (Steady)</text>
+  <text x="638" y="355" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#334155">Beat t2 (Steady)</text>
+  <text x="838" y="355" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#c2410c">Beat t_end (Lookahead)</text>
+  <text x="1028" y="355" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#047857">Next Step</text>
+
+  <!-- Vertical Beat Dividers -->
+  <g stroke="#e2e8f0" stroke-width="1">
+    <line x1="190" y1="332" x2="190" y2="610"/>
+    <line x1="368" y1="332" x2="368" y2="610"/>
+    <line x1="548" y1="332" x2="548" y2="610"/>
+    <line x1="728" y1="332" x2="728" y2="610"/>
+    <line x1="948" y1="332" x2="948" y2="610"/>
+  </g>
+  <!-- Horizontal Lane Dividers -->
+  <g stroke="#e2e8f0" stroke-width="1">
+    <line x1="44" y1="448" x2="1116" y2="448"/>
+    <line x1="44" y1="528" x2="1116" y2="528"/>
+  </g>
+
+  <!-- Row 1: GPU compute_stream -->
+  <text x="118" y="402" text-anchor="middle" class="sans" font-size="13" font-weight="600" fill="#047857">GPU Compute</text>
+  <text x="118" y="420" text-anchor="middle" class="mono" font-size="11" fill="#64748b">compute_stream</text>
+
+  <rect x="202" y="384" width="154" height="46" rx="8" fill="#059669"/>
+  <text x="279" y="405" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#ffffff">Run Blk #0..11</text>
+  <text x="279" y="422" text-anchor="middle" class="sans" font-size="10.5" fill="#d1fae5">In-VRAM · Zero Copy</text>
+
+  <rect x="380" y="384" width="156" height="46" rx="8" fill="#10b981"/>
+  <text x="458" y="405" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#ffffff">Run Blk #12</text>
+  <text x="458" y="422" text-anchor="middle" class="mono" font-size="10.5" fill="#ecfdf5">Read S0 · 51-112 ms</text>
+
+  <rect x="560" y="384" width="156" height="46" rx="8" fill="#10b981"/>
+  <text x="638" y="405" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#ffffff">Run Blk #13</text>
+  <text x="638" y="422" text-anchor="middle" class="mono" font-size="10.5" fill="#ecfdf5">Read S1 · 51-112 ms</text>
+
+  <rect x="742" y="384" width="192" height="46" rx="8" fill="#10b981"/>
+  <text x="838" y="405" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#ffffff">··· Run Final Blk #27</text>
+  <text x="838" y="422" text-anchor="middle" class="mono" font-size="10.5" fill="#ecfdf5">Read S1 · 51-112 ms</text>
+
+  <rect x="960" y="384" width="144" height="46" rx="8" fill="#059669"/>
+  <text x="1032" y="405" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#ffffff">Last → Next #12</text>
+  <text x="1032" y="422" text-anchor="middle" class="sans" font-size="10.5" fill="#d1fae5">S0 Ready · 0 Stall</text>
+
+  <!-- Row 2: PCIe copy_stream -->
+  <text x="118" y="482" text-anchor="middle" class="sans" font-size="13" font-weight="600" fill="#1d4ed8">PCIe H2D DMA</text>
+  <text x="118" y="500" text-anchor="middle" class="mono" font-size="11" fill="#64748b">copy_stream</text>
+
+  <rect x="202" y="464" width="154" height="46" rx="8" fill="#2563eb"/>
+  <text x="279" y="485" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#ffffff">Prefetch #12 → S0</text>
+  <text x="279" y="502" text-anchor="middle" class="mono" font-size="10.5" fill="#dbeafe">Pin0 → GPU S0 (~26ms)</text>
+
+  <rect x="380" y="464" width="156" height="46" rx="8" fill="#2563eb"/>
+  <text x="458" y="485" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#ffffff">Prefetch #13 → S1</text>
+  <text x="458" y="502" text-anchor="middle" class="mono" font-size="10.5" fill="#dbeafe">Pin1 → GPU S1 (~26ms)</text>
+
+  <rect x="560" y="464" width="156" height="46" rx="8" fill="#2563eb"/>
+  <text x="638" y="485" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#ffffff">Prefetch #14 → S0</text>
+  <text x="638" y="502" text-anchor="middle" class="mono" font-size="10.5" fill="#dbeafe">Pin0 → GPU S0 (~26ms)</text>
+
+  <rect x="742" y="464" width="192" height="46" rx="8" fill="#ea580c"/>
+  <text x="838" y="485" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#ffffff">Lookahead: Next #12 → S0</text>
+  <text x="838" y="502" text-anchor="middle" class="sans" font-size="10.5" fill="#ffedd5">Hidden Behind Blk #27</text>
+
+  <rect x="960" y="464" width="144" height="46" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-dasharray="4,3"/>
+  <text x="1032" y="492" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#2563eb">Prefetch #13 → S1</text>
+
+  <!-- Lookahead diagonal arrow to Next Step -->
+  <path d="M 934 480 L 958 418" fill="none" stroke="#ea580c" stroke-width="2" stroke-dasharray="4,2" marker-end="url(#arr-o)"/>
+
+  <!-- Row 3: CPU Producer -->
+  <text x="118" y="562" text-anchor="middle" class="sans" font-size="13" font-weight="600" fill="#475569">CPU Producer</text>
+  <text x="118" y="580" text-anchor="middle" class="mono" font-size="11" fill="#64748b">mmap → Ring</text>
+
+  <rect x="202" y="544" width="154" height="46" rx="8" fill="#64748b"/>
+  <text x="279" y="565" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#ffffff">Pack #13 → Pin1</text>
+  <text x="279" y="582" text-anchor="middle" class="sans" font-size="10.5" fill="#e2e8f0">Ready Before Beat t1</text>
+
+  <rect x="380" y="544" width="156" height="46" rx="8" fill="#64748b"/>
+  <text x="458" y="565" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#ffffff">Pack #14 → Pin0</text>
+  <text x="458" y="582" text-anchor="middle" class="mono" font-size="10" fill="#e2e8f0">Wait Pin0 dma_done</text>
+
+  <rect x="560" y="544" width="156" height="46" rx="8" fill="#64748b"/>
+  <text x="638" y="565" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#ffffff">Pack #15 → Pin1</text>
+  <text x="638" y="582" text-anchor="middle" class="sans" font-size="10.5" fill="#e2e8f0">1 Beat Ahead (~18ms)</text>
+
+  <rect x="742" y="544" width="192" height="46" rx="8" fill="#64748b"/>
+  <text x="838" y="565" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#ffffff">Pack Next #13 → Pin1</text>
+  <text x="838" y="582" text-anchor="middle" class="sans" font-size="10.5" fill="#e2e8f0">Seamless Next Step</text>
+
+  <rect x="960" y="544" width="144" height="46" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-dasharray="4,3"/>
+  <text x="1032" y="572" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#475569">Pack #14 → Pin0</text>
+
+  <!-- Bottom Takeaway Bar -->
+  <rect x="44" y="622" width="1072" height="28" rx="8" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="580" y="641" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#047857">
+    Key Takeaway: CPU Pack (~18 ms)  &lt;  PCIe 5.0 H2D (~26 ms)  ≪  GPU BF16 Compute (51–112 ms)  →  3-Way Overlap, 0 Stalls, 1.62 GiB Pinned RAM
+  </text>
+</svg>
