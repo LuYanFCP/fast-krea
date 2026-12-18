@@ -104,6 +104,92 @@ bool try_map_indexed_block(
     return true;
 }
 
+std::string map_qwen21_block_sublayer(std::string_view sub) {
+    if (sub == "attn.to_q" || sub == "attn_to_q" || sub == "attn.wq" || sub == "attn_wq") {
+        return "attn.to_q";
+    }
+    if (sub == "attn.to_k" || sub == "attn_to_k" || sub == "attn.wk" || sub == "attn_wk") {
+        return "attn.to_k";
+    }
+    if (sub == "attn.to_v" || sub == "attn_to_v" || sub == "attn.wv" || sub == "attn_wv") {
+        return "attn.to_v";
+    }
+    if (sub == "attn.to_out.0" || sub == "attn_to_out_0" ||
+        sub == "attn.to_out" || sub == "attn_to_out" ||
+        sub == "attn.wo" || sub == "attn_wo") {
+        return "attn.to_out.0";
+    }
+    if (sub == "img_mlp.gate_layer" || sub == "img_mlp_gate_layer" ||
+        sub == "mlp.gate_layer" || sub == "mlp_gate_layer" ||
+        sub == "ff.gate_layer" || sub == "ff_gate_layer" ||
+        sub == "img_mlp.gate" || sub == "img_mlp_gate") {
+        return "img_mlp.gate_layer";
+    }
+    if (sub == "img_mlp.proj" || sub == "img_mlp_proj" ||
+        sub == "mlp.proj" || sub == "mlp_proj" ||
+        sub == "ff.proj" || sub == "ff_proj" ||
+        sub == "img_mlp.up" || sub == "img_mlp_up") {
+        return "img_mlp.proj";
+    }
+    if (sub == "img_mlp.out" || sub == "img_mlp_out" ||
+        sub == "mlp.out" || sub == "mlp_out" ||
+        sub == "ff.out" || sub == "ff_out" ||
+        sub == "img_mlp.down" || sub == "img_mlp_down") {
+        return "img_mlp.out";
+    }
+    return {};
+}
+
+// Parse "<prefix><sep><digits><sep><sublayer>" using a custom sublayer mapper.
+bool try_map_indexed_block_fn(
+    std::string_view stem,
+    std::string_view match_prefix,
+    char sep,
+    std::string_view canon_prefix,
+    std::string (*mapper)(std::string_view),
+    std::string& out) {
+    if (!starts_with(stem, match_prefix)) return false;
+    std::string_view rest = stem.substr(match_prefix.size());
+    size_t sep_pos = rest.find(sep);
+    if (sep_pos == std::string_view::npos || sep_pos == 0) return false;
+    std::string_view idx_sv = rest.substr(0, sep_pos);
+    for (char c : idx_sv) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    }
+    std::string_view sub_sv = rest.substr(sep_pos + 1);
+    std::string mapped_sub = mapper(sub_sv);
+    if (mapped_sub.empty()) return false;
+    out.assign(canon_prefix);
+    out.push_back('.');
+    out.append(idx_sv);
+    out.push_back('.');
+    out.append(mapped_sub);
+    return true;
+}
+
+std::string_view strip_lora_outer_prefixes(std::string_view s) noexcept {
+    bool stripped = true;
+    while (stripped) {
+        stripped = false;
+        constexpr std::string_view kPrefixes[] = {
+            "base_model.model.",
+            "diffusion_model.",
+            "model.",
+            "transformer.",
+            "lora_unet_",
+            "lora_transformer_"
+        };
+        for (std::string_view p : kPrefixes) {
+            if (starts_with(s, p)) {
+                s.remove_prefix(p.size());
+                stripped = true;
+                break;
+            }
+        }
+    }
+    return s;
+}
+
 } // namespace
 
 bool parse_lora_spec(const std::string& arg, LoraSpec& out, std::string* err_out) {
@@ -210,6 +296,46 @@ std::string normalize_krea2_lora_key(const std::string& raw_stem) {
     return {};
 }
 
+std::string normalize_qwen21_lora_key(const std::string& raw_stem) {
+    std::string_view s = strip_lora_outer_prefixes(raw_stem);
+
+    // 1. Resident / non-block linears
+    if (s == "img_in") return "img_in";
+    if (s == "txt_in.in_layer" || s == "txt_in_in_layer") return "txt_in.in_layer";
+    if (s == "txt_in.out_layer" || s == "txt_in_out_layer") return "txt_in.out_layer";
+    if (s == "time_text_embed.timestep_embedder.linear_1" ||
+        s == "time_text_embed_timestep_embedder_linear_1" ||
+        s == "timestep_embedder.linear_1" ||
+        s == "timestep_embedder_linear_1") {
+        return "time_text_embed.timestep_embedder.linear_1";
+    }
+    if (s == "time_text_embed.timestep_embedder.linear_2" ||
+        s == "time_text_embed_timestep_embedder_linear_2" ||
+        s == "timestep_embedder.linear_2" ||
+        s == "timestep_embedder_linear_2") {
+        return "time_text_embed.timestep_embedder.linear_2";
+    }
+    if (s == "modulation.1" || s == "modulation_1") return "modulation.1";
+    if (s == "norm_out.linear" || s == "norm_out_linear") return "norm_out.linear";
+    if (s == "proj_out") return "proj_out";
+
+    // 2. Indexed transformer blocks (0..31)
+    std::string mapped;
+    if (try_map_indexed_block_fn(s, "transformer_blocks.", '.', "transformer_blocks", map_qwen21_block_sublayer, mapped)) {
+        return mapped;
+    }
+    if (try_map_indexed_block_fn(s, "blocks.", '.', "transformer_blocks", map_qwen21_block_sublayer, mapped)) {
+        return mapped;
+    }
+    if (try_map_indexed_block_fn(s, "transformer_blocks_", '_', "transformer_blocks", map_qwen21_block_sublayer, mapped)) {
+        return mapped;
+    }
+    if (try_map_indexed_block_fn(s, "blocks_", '_', "transformer_blocks", map_qwen21_block_sublayer, mapped)) {
+        return mapped;
+    }
+    return {};
+}
+
 void LoraBundle::clear() noexcept {
     layers_.clear();
     files_.clear();
@@ -218,7 +344,7 @@ void LoraBundle::clear() noexcept {
     total_pairs_unmatched_ = 0;
 }
 
-bool LoraBundle::load(const std::vector<LoraSpec>& specs, std::string* err_out) {
+bool LoraBundle::load(const std::vector<LoraSpec>& specs, std::string* err_out, LoraArch arch) {
     clear();
     specs_ = specs;
     files_.reserve(specs.size());
@@ -292,7 +418,9 @@ bool LoraBundle::load(const std::vector<LoraSpec>& specs, std::string* err_out) 
                 return false;
             }
 
-            const std::string canon = normalize_krea2_lora_key(raw_stem);
+            const std::string canon = (arch == LoraArch::Qwen21)
+                ? normalize_qwen21_lora_key(raw_stem)
+                : normalize_krea2_lora_key(raw_stem);
             if (canon.empty()) {
                 ++total_pairs_unmatched_;
                 continue;

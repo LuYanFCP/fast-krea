@@ -388,6 +388,8 @@ class EngineManager:
         model_dir: str = "",
         qwen21_dir: str = "",
         ref_images: Optional[List[str]] = None,
+        loras: Optional[List[Tuple[str, float]]] = None,
+        lora_mode: str = "merge",
         max_resident_blocks: int = -1,
         tiled_vae: int = -1,
         prompt_cache: bool = True,
@@ -423,6 +425,12 @@ class EngineManager:
             for ref in (ref_images or []):
                 if ref:
                     argv += ["--ref-image", str(ref)]
+            if loras:
+                for path, strength in loras:
+                    if path:
+                        argv += ["--lora", f"{path}:{float(strength):g}"]
+                if lora_mode in ("merge", "side"):
+                    argv += ["--lora-mode", lora_mode]
             if max_resident_blocks >= 0:
                 argv += ["--max-resident-blocks", str(int(max_resident_blocks))]
             if tiled_vae == 1:

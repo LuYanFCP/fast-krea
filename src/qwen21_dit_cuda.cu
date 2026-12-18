@@ -2,6 +2,7 @@
 #include "fk/qwen21_dit.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -317,6 +318,65 @@ void fill_sinusoidal_timestep_bf16(float t_unit, __nv_bfloat16* out_256) {
     }
 }
 
+bool convert_lora_2d_to_bf16_host(
+    const SafetensorsFile& sf,
+    const TensorInfo& ti,
+    int rows,
+    int cols,
+    bool transpose,
+    std::vector<__nv_bfloat16>& out,
+    std::string* err_out) {
+    const uint8_t* src = sf.data_ptr(ti);
+    if (!src) {
+        if (err_out) *err_out = "Missing LoRA tensor data for " + ti.name;
+        return false;
+    }
+    const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    out.resize(n);
+
+    auto read_bf16 = [&](size_t idx) -> __nv_bfloat16 {
+        if (ti.dtype == DType::BF16) {
+            __nv_bfloat16 b{};
+            std::memcpy(&b, src + idx * sizeof(__nv_bfloat16), sizeof(__nv_bfloat16));
+            return b;
+        }
+        if (ti.dtype == DType::F32) {
+            float v = 0.0f;
+            std::memcpy(&v, src + idx * sizeof(float), sizeof(float));
+            return __float2bfloat16(v);
+        }
+        if (ti.dtype == DType::F16) {
+            __half h{};
+            std::memcpy(&h, src + idx * sizeof(__half), sizeof(__half));
+            return __float2bfloat16(__half2float(h));
+        }
+        return __float2bfloat16(0.0f);
+    };
+
+    if (ti.dtype != DType::BF16 && ti.dtype != DType::F32 && ti.dtype != DType::F16) {
+        if (err_out) *err_out = "Unsupported LoRA dtype for " + ti.name + ": " + dtype_name(ti.dtype);
+        return false;
+    }
+
+    if (!transpose) {
+        if (ti.dtype == DType::BF16) {
+            std::memcpy(out.data(), src, n * sizeof(__nv_bfloat16));
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                out[i] = read_bf16(i);
+            }
+        }
+    } else {
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                out[static_cast<size_t>(c) * static_cast<size_t>(rows) + static_cast<size_t>(r)] =
+                    read_bf16(static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c));
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 QwenImage21DitEngine::~QwenImage21DitEngine() {
@@ -326,6 +386,34 @@ QwenImage21DitEngine::~QwenImage21DitEngine() {
 void QwenImage21DitEngine::unload() noexcept {
     host_ring_.destroy();
     gpu_streamer_.destroy();
+    for (auto& blk_lora : block_loras_) {
+        auto free_vec = [](std::vector<Q21LoraBranch>& v) {
+            for (auto& b : v) {
+                if (b.d_a) { cudaFree(b.d_a); b.d_a = nullptr; }
+                if (b.d_b) { cudaFree(b.d_b); b.d_b = nullptr; }
+            }
+            v.clear();
+        };
+        free_vec(blk_lora.to_q);
+        free_vec(blk_lora.to_k);
+        free_vec(blk_lora.to_v);
+        free_vec(blk_lora.to_out);
+        free_vec(blk_lora.mlp_gate);
+        free_vec(blk_lora.mlp_proj);
+        free_vec(blk_lora.mlp_out);
+    }
+    block_loras_.clear();
+    if (d_lora_scratch_) {
+        cudaFree(d_lora_scratch_);
+        d_lora_scratch_ = nullptr;
+    }
+    lora_scratch_elems_ = 0;
+    lora_max_rank_ = 0;
+    lora_matched_pairs_ = 0;
+    lora_unmatched_pairs_ = 0;
+    lora_merged_layers_ = 0;
+    lora_side_layers_ = 0;
+    lora_vram_bytes_ = 0;
     if (d_workspace_) {
         cudaFree(d_workspace_);
         d_workspace_ = nullptr;
@@ -456,13 +544,159 @@ bool QwenImage21DitEngine::ensure_workspace(int text_len, int h_lat, int w_lat, 
     return true;
 }
 
+bool QwenImage21DitEngine::ensure_lora_scratch(int seq_m, std::string* err_out) {
+    if (lora_max_rank_ <= 0) return true;
+    const size_t need = static_cast<size_t>(seq_m) * static_cast<size_t>(lora_max_rank_);
+    if (d_lora_scratch_ && need <= lora_scratch_elems_) return true;
+    if (d_lora_scratch_) {
+        cudaFree(d_lora_scratch_);
+        d_lora_scratch_ = nullptr;
+        lora_scratch_elems_ = 0;
+    }
+    if (!check_cuda(cudaMalloc(&d_lora_scratch_, need * sizeof(__nv_bfloat16)),
+                    "QwenImage21DitEngine malloc lora_scratch", err_out)) {
+        return false;
+    }
+    lora_scratch_elems_ = need;
+    return true;
+}
+
+bool QwenImage21DitEngine::merge_lora_to_bf16_weight(
+    const std::string& canonical_key,
+    const LoraBundle& bundle,
+    __nv_bfloat16* d_w,
+    int out_features,
+    int in_features,
+    std::string* err_out) {
+    const auto* deltas = bundle.find_deltas(canonical_key);
+    if (!deltas || deltas->empty()) return true;
+
+    std::vector<__nv_bfloat16> h_b;
+    std::vector<__nv_bfloat16> h_a_t;
+    for (const LoraLayerDelta& d : *deltas) {
+        if (d.out_features != out_features || d.in_features != in_features) {
+            if (err_out) {
+                std::ostringstream oss;
+                oss << "Qwen-Image-2.1 LoRA shape mismatch on '" << canonical_key
+                    << "': expected [" << out_features << ", " << in_features
+                    << "], got [" << d.out_features << ", " << d.in_features << "]";
+                *err_out = oss.str();
+            }
+            return false;
+        }
+        if (!convert_lora_2d_to_bf16_host(*d.sf, *d.lora_b, out_features, d.rank, false, h_b, err_out) ||
+            !convert_lora_2d_to_bf16_host(*d.sf, *d.lora_a, d.rank, in_features, true, h_a_t, err_out)) {
+            return false;
+        }
+
+        __nv_bfloat16* d_b = nullptr;
+        __nv_bfloat16* d_a_t = nullptr;
+        const size_t b_bytes = h_b.size() * sizeof(__nv_bfloat16);
+        const size_t a_bytes = h_a_t.size() * sizeof(__nv_bfloat16);
+        if (!check_cuda(cudaMalloc(&d_b, b_bytes), "Qwen21 LoRA merge malloc B", err_out) ||
+            !check_cuda(cudaMalloc(&d_a_t, a_bytes), "Qwen21 LoRA merge malloc A^T", err_out)) {
+            if (d_b) cudaFree(d_b);
+            if (d_a_t) cudaFree(d_a_t);
+            return false;
+        }
+        bool ok =
+            check_cuda(cudaMemcpyAsync(d_b, h_b.data(), b_bytes, cudaMemcpyHostToDevice, compute_stream_),
+                       "Qwen21 LoRA merge copy B", err_out) &&
+            check_cuda(cudaMemcpyAsync(d_a_t, h_a_t.data(), a_bytes, cudaMemcpyHostToDevice, compute_stream_),
+                       "Qwen21 LoRA merge copy A^T", err_out) &&
+            cublas_.gemm_bf16(out_features, in_features, d.rank, d_b, d_a_t, d_w,
+                              d.scale, 1.0f, nullptr, compute_stream_, err_out) &&
+            check_cuda(cudaStreamSynchronize(compute_stream_), "Qwen21 LoRA merge sync", err_out);
+        cudaFree(d_b);
+        cudaFree(d_a_t);
+        if (!ok) return false;
+    }
+    ++lora_merged_layers_;
+    return true;
+}
+
+bool QwenImage21DitEngine::upload_lora_side_branches(
+    const std::string& canonical_key,
+    const LoraBundle& bundle,
+    int out_features,
+    int in_features,
+    std::vector<Q21LoraBranch>& dst,
+    std::string* err_out) {
+    const auto* deltas = bundle.find_deltas(canonical_key);
+    if (!deltas || deltas->empty()) return true;
+
+    std::vector<__nv_bfloat16> h_a;
+    std::vector<__nv_bfloat16> h_b;
+    for (const LoraLayerDelta& d : *deltas) {
+        if (d.out_features != out_features || d.in_features != in_features) {
+            if (err_out) {
+                std::ostringstream oss;
+                oss << "Qwen-Image-2.1 LoRA shape mismatch on '" << canonical_key
+                    << "': expected [" << out_features << ", " << in_features
+                    << "], got [" << d.out_features << ", " << d.in_features << "]";
+                *err_out = oss.str();
+            }
+            return false;
+        }
+        if (!convert_lora_2d_to_bf16_host(*d.sf, *d.lora_a, d.rank, in_features, false, h_a, err_out) ||
+            !convert_lora_2d_to_bf16_host(*d.sf, *d.lora_b, out_features, d.rank, false, h_b, err_out)) {
+            return false;
+        }
+        Q21LoraBranch br{};
+        br.rank = d.rank;
+        br.out_features = out_features;
+        br.in_features = in_features;
+        br.scale = d.scale;
+        const size_t a_bytes = h_a.size() * sizeof(__nv_bfloat16);
+        const size_t b_bytes = h_b.size() * sizeof(__nv_bfloat16);
+        if (!check_cuda(cudaMalloc(&br.d_a, a_bytes), "Qwen21 LoRA side malloc A", err_out) ||
+            !check_cuda(cudaMalloc(&br.d_b, b_bytes), "Qwen21 LoRA side malloc B", err_out) ||
+            !check_cuda(cudaMemcpy(br.d_a, h_a.data(), a_bytes, cudaMemcpyHostToDevice),
+                        "Qwen21 LoRA side copy A", err_out) ||
+            !check_cuda(cudaMemcpy(br.d_b, h_b.data(), b_bytes, cudaMemcpyHostToDevice),
+                        "Qwen21 LoRA side copy B", err_out)) {
+            if (br.d_a) cudaFree(br.d_a);
+            if (br.d_b) cudaFree(br.d_b);
+            return false;
+        }
+        lora_vram_bytes_ += a_bytes + b_bytes;
+        lora_max_rank_ = std::max(lora_max_rank_, d.rank);
+        dst.push_back(br);
+    }
+    ++lora_side_layers_;
+    return true;
+}
+
+bool QwenImage21DitEngine::apply_lora_branches(
+    const std::vector<Q21LoraBranch>& branches,
+    const __nv_bfloat16* d_x,
+    __nv_bfloat16* d_y,
+    int seq_m,
+    cudaStream_t stream,
+    std::string* err_out) {
+    if (branches.empty()) return true;
+    for (const Q21LoraBranch& br : branches) {
+        if (!cublas_.gemm_bf16(seq_m, br.rank, br.in_features, d_x, br.d_a, d_lora_scratch_,
+                               1.0f, 0.0f, nullptr, stream, err_out)) {
+            return false;
+        }
+        if (!cublas_.gemm_bf16(seq_m, br.out_features, br.rank, d_lora_scratch_, br.d_b, d_y,
+                               br.scale, 1.0f, nullptr, stream, err_out)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool QwenImage21DitEngine::load(
     const std::string& dit_file_or_dir,
     int width,
     int height,
     int max_text_len,
     int max_resident_blocks,
-    std::string* err_out) {
+    std::string* err_out,
+    const std::vector<LoraSpec>& loras,
+    LoraMode lora_mode) {
     unload();
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -524,10 +758,10 @@ bool QwenImage21DitEngine::load(
         unload();
         return false;
     }
-    auto upload_r = [&](const std::string& name, size_t dst_off) -> const __nv_bfloat16* {
+    auto upload_r = [&](const std::string& name, size_t dst_off) -> __nv_bfloat16* {
         const TensorInfo* ti = st_.find(name);
         cudaMemcpy(d_resident_misc_ + dst_off, st_.data_ptr(name), static_cast<size_t>(ti->nbytes()), cudaMemcpyHostToDevice);
-        return reinterpret_cast<const __nv_bfloat16*>(d_resident_misc_ + dst_off);
+        return reinterpret_cast<__nv_bfloat16*>(d_resident_misc_ + dst_off);
     };
     res_.img_in          = upload_r(rdesc.img_in.weight_name, o_img_in);
     res_.txt_in_norm     = upload_r(rdesc.txt_in_norm, o_txt_norm);
@@ -590,6 +824,78 @@ bool QwenImage21DitEngine::load(
         resident_vram_bytes_ = roff + res_blk_bytes;
     } else {
         resident_vram_bytes_ = roff;
+    }
+
+    // Apply LoRA adapters (if provided):
+    //   - Resident misc linears: lossless BF16 weight-space merge on GPU
+    //   - Resident blocks (0..R-1): BF16 weight-space merge in Merge mode, or side-branch in Side mode
+    //   - Streamed blocks (R..31): BF16 GPU side-branch (0 extra host RAM, mmap stays read-only)
+    if (!loras.empty()) {
+        LoraBundle bundle;
+        if (!bundle.load(loras, err_out, LoraArch::Qwen21)) {
+            unload();
+            return false;
+        }
+        lora_matched_pairs_ = bundle.total_pairs_matched();
+        lora_unmatched_pairs_ = bundle.total_pairs_unmatched();
+        if (lora_matched_pairs_ == 0) {
+            if (err_out) {
+                *err_out = "LoRA matched 0 Qwen-Image-2.1 layers (unmatched=" +
+                           std::to_string(lora_unmatched_pairs_) +
+                           "); verify this LoRA was trained for Qwen-Image-2.1";
+            }
+            unload();
+            return false;
+        }
+
+        const auto& cfg = model_.config();
+        const int D = cfg.hidden_size;
+        const int F = cfg.ffn_hidden_size();
+
+        // 1. Merge into resident misc linears
+        if (!merge_lora_to_bf16_weight("img_in", bundle, res_.img_in, D, cfg.in_channels, err_out) ||
+            !merge_lora_to_bf16_weight("txt_in.in_layer", bundle, res_.txt_in_layer, D, cfg.context_in_dim, err_out) ||
+            !merge_lora_to_bf16_weight("txt_in.out_layer", bundle, res_.txt_out_layer, D, D, err_out) ||
+            !merge_lora_to_bf16_weight("time_text_embed.timestep_embedder.linear_1", bundle, res_.time_linear_1, D, cfg.time_freq_dim, err_out) ||
+            !merge_lora_to_bf16_weight("time_text_embed.timestep_embedder.linear_2", bundle, res_.time_linear_2, D, D, err_out) ||
+            !merge_lora_to_bf16_weight("modulation.1", bundle, res_.modulation_1, cfg.mod_chunks * D, D, err_out) ||
+            !merge_lora_to_bf16_weight("norm_out.linear", bundle, res_.norm_out_linear, D, D, err_out) ||
+            !merge_lora_to_bf16_weight("proj_out", bundle, res_.proj_out, cfg.out_channels, D, err_out)) {
+            unload();
+            return false;
+        }
+
+        // 2. Transformer blocks: merge resident (Merge mode) and/or attach side-branch
+        block_loras_.resize(static_cast<size_t>(total_layers));
+        for (int i = 0; i < total_layers; ++i) {
+            const std::string pfx = "transformer_blocks." + std::to_string(i);
+            const bool is_resident = (i < num_resident_blocks_);
+            if (is_resident && lora_mode == LoraMode::Merge) {
+                uint8_t* blk_base = d_resident_blocks_ + static_cast<size_t>(i) * blk_layout_.total_bytes;
+                if (!merge_lora_to_bf16_weight(pfx + ".attn.to_q", bundle, reinterpret_cast<__nv_bfloat16*>(blk_base + blk_layout_.to_q), D, D, err_out) ||
+                    !merge_lora_to_bf16_weight(pfx + ".attn.to_k", bundle, reinterpret_cast<__nv_bfloat16*>(blk_base + blk_layout_.to_k), D, D, err_out) ||
+                    !merge_lora_to_bf16_weight(pfx + ".attn.to_v", bundle, reinterpret_cast<__nv_bfloat16*>(blk_base + blk_layout_.to_v), D, D, err_out) ||
+                    !merge_lora_to_bf16_weight(pfx + ".attn.to_out.0", bundle, reinterpret_cast<__nv_bfloat16*>(blk_base + blk_layout_.to_out), D, D, err_out) ||
+                    !merge_lora_to_bf16_weight(pfx + ".img_mlp.gate_layer", bundle, reinterpret_cast<__nv_bfloat16*>(blk_base + blk_layout_.mlp_gate), F, D, err_out) ||
+                    !merge_lora_to_bf16_weight(pfx + ".img_mlp.proj", bundle, reinterpret_cast<__nv_bfloat16*>(blk_base + blk_layout_.mlp_proj), F, D, err_out) ||
+                    !merge_lora_to_bf16_weight(pfx + ".img_mlp.out", bundle, reinterpret_cast<__nv_bfloat16*>(blk_base + blk_layout_.mlp_out), D, F, err_out)) {
+                    unload();
+                    return false;
+                }
+            } else {
+                auto& bl = block_loras_[static_cast<size_t>(i)];
+                if (!upload_lora_side_branches(pfx + ".attn.to_q", bundle, D, D, bl.to_q, err_out) ||
+                    !upload_lora_side_branches(pfx + ".attn.to_k", bundle, D, D, bl.to_k, err_out) ||
+                    !upload_lora_side_branches(pfx + ".attn.to_v", bundle, D, D, bl.to_v, err_out) ||
+                    !upload_lora_side_branches(pfx + ".attn.to_out.0", bundle, D, D, bl.to_out, err_out) ||
+                    !upload_lora_side_branches(pfx + ".img_mlp.gate_layer", bundle, F, D, bl.mlp_gate, err_out) ||
+                    !upload_lora_side_branches(pfx + ".img_mlp.proj", bundle, F, D, bl.mlp_proj, err_out) ||
+                    !upload_lora_side_branches(pfx + ".img_mlp.out", bundle, D, F, bl.mlp_out, err_out)) {
+                    unload();
+                    return false;
+                }
+            }
+        }
     }
 
     // Initialize double-buffered streamer + pinned ring if any blocks are streamed
@@ -665,6 +971,17 @@ bool QwenImage21DitEngine::run_block(
         !cublas_.gemm_bf16(seq_m, D, D, d_xmod_, w_v, v_dst, 1.0f, 0.0f, nullptr, stream, err_out)) {
         return false;
     }
+    const Q21BlockLora* blk_lora =
+        (!block_loras_.empty() && layer_idx < static_cast<int>(block_loras_.size()))
+            ? &block_loras_[static_cast<size_t>(layer_idx)]
+            : nullptr;
+    if (blk_lora) {
+        if (!apply_lora_branches(blk_lora->to_q, d_xmod_, d_q_, seq_m, stream, err_out) ||
+            !apply_lora_branches(blk_lora->to_k, d_xmod_, k_dst, seq_m, stream, err_out) ||
+            !apply_lora_branches(blk_lora->to_v, d_xmod_, v_dst, seq_m, stream, err_out)) {
+            return false;
+        }
+    }
 
     // 3. Fused QK-RMSNorm + Interleaved 3-axis RoPE
     q21_qk_norm_rope_interleaved_128_kernel<<<dim3(seq_m, H), 64, 0, stream>>>(
@@ -718,6 +1035,9 @@ bool QwenImage21DitEngine::run_block(
     if (!cublas_.gemm_bf16(seq_m, D, D, d_attn_out_, w_out, d_xmod_, 1.0f, 0.0f, nullptr, stream, err_out)) {
         return false;
     }
+    if (blk_lora && !apply_lora_branches(blk_lora->to_out, d_attn_out_, d_xmod_, seq_m, stream, err_out)) {
+        return false;
+    }
     const int res_blocks_grid = static_cast<int>((static_cast<size_t>(seq_m) * D + 255ULL) / 256ULL);
     q21_residual_tanh_gate_bf16_kernel<<<res_blocks_grid, 256, 0, stream>>>(
         d_h, d_xmod_, gate1_real, gate1_zero, seq_m, D, is_prefill ? prefix_len : 0);
@@ -731,11 +1051,20 @@ bool QwenImage21DitEngine::run_block(
         !cublas_.gemm_bf16(seq_m, F, D, d_xmod_, w_proj, d_mlp_up_, 1.0f, 0.0f, nullptr, stream, err_out)) {
         return false;
     }
+    if (blk_lora) {
+        if (!apply_lora_branches(blk_lora->mlp_gate, d_xmod_, d_mlp_gate_, seq_m, stream, err_out) ||
+            !apply_lora_branches(blk_lora->mlp_proj, d_xmod_, d_mlp_up_, seq_m, stream, err_out)) {
+            return false;
+        }
+    }
     const size_t mlp_n = static_cast<size_t>(seq_m) * F;
     q21_swiglu_inplace_bf16_kernel<<<static_cast<int>((mlp_n + 255ULL) / 256ULL), 256, 0, stream>>>(
         d_mlp_gate_, d_mlp_up_, mlp_n);
 
     if (!cublas_.gemm_bf16(seq_m, D, F, d_mlp_gate_, w_mlpout, d_xmod_, 1.0f, 0.0f, nullptr, stream, err_out)) {
+        return false;
+    }
+    if (blk_lora && !apply_lora_branches(blk_lora->mlp_out, d_mlp_gate_, d_xmod_, seq_m, stream, err_out)) {
         return false;
     }
     q21_residual_tanh_gate_bf16_kernel<<<res_blocks_grid, 256, 0, stream>>>(
@@ -828,6 +1157,7 @@ bool QwenImage21DitEngine::denoise_i2i(
 
     const int L_tot = prefix_len + L_img;
     if (!ensure_workspace(prefix_len, h_lat, w_lat, err_out)) return false;
+    if (!ensure_lora_scratch(L_tot, err_out)) return false;
 
     const auto t_total_0 = std::chrono::steady_clock::now();
 
@@ -1027,7 +1357,8 @@ bool QwenImage21DitEngine::denoise_i2i(
         stats_out->num_steps = num_steps;
         stats_out->num_resident_blocks = num_resident_blocks_;
         stats_out->num_streamed_blocks = cfg.num_layers - num_resident_blocks_;
-        stats_out->peak_vram_bytes = resident_vram_bytes_ + workspace_bytes_ +
+        stats_out->peak_vram_bytes = resident_vram_bytes_ + workspace_bytes_ + lora_vram_bytes_ +
+                                     lora_scratch_elems_ * sizeof(__nv_bfloat16) +
                                      ((num_resident_blocks_ < cfg.num_layers) ? 2ULL * blk_layout_.total_bytes : 0ULL);
     }
     return true;

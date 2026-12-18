@@ -380,6 +380,7 @@ class FastQwen21Sampler:
                 "executable": ("STRING", {"default": "", "multiline": False}),
             },
             "optional": {
+                "loras": ("FK_LORAS",),
                 "ref_image_1": ("IMAGE",),
                 "ref_image_2": ("IMAGE",),
                 "ref_image_3": ("IMAGE",),
@@ -403,6 +404,7 @@ class FastQwen21Sampler:
         tiled_vae,
         prompt_cache,
         executable,
+        loras=None,
         ref_image_1=None,
         ref_image_2=None,
         ref_image_3=None,
@@ -432,6 +434,7 @@ class FastQwen21Sampler:
                     save_image_tensor(ref_img, ref_path)
                     ref_paths.append(ref_path)
 
+            lora_list = list(loras) if loras else []
             t0 = time.time()
             reply = ENGINE.generate_qwen21(
                 prompt=str(prompt),
@@ -441,6 +444,7 @@ class FastQwen21Sampler:
                 seed=int(seed),
                 qwen21_dir=str(Path(qdir).resolve()),
                 ref_images=ref_paths,
+                loras=lora_list,
                 max_resident_blocks=int(max_resident_blocks),
                 tiled_vae={"auto": -1, "on": 1, "off": 0}[tiled_vae],
                 prompt_cache=bool(prompt_cache),
@@ -449,7 +453,7 @@ class FastQwen21Sampler:
             elapsed = time.time() - t0
             log(
                 f"Qwen-Image-2.1 ({reply.get('mode', 'qwen21')}) generated "
-                f"{width}x{height} in {elapsed:.2f}s (refs={len(ref_paths)})"
+                f"{width}x{height} in {elapsed:.2f}s (refs={len(ref_paths)}, loras={len(lora_list)})"
             )
         finally:
             for p in ref_paths:

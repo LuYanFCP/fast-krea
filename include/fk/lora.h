@@ -35,6 +35,12 @@ struct LoraLayerDelta {
     float scale = 1.0f; // strength * (alpha / rank)
 };
 
+// Target model architecture for LoRA key normalization.
+enum class LoraArch : uint8_t {
+    Krea2 = 0,
+    Qwen21 = 1,
+};
+
 // Parse `<path>` or `<path>:<strength>` cleanly on Windows & POSIX.
 // Only treats the substring after the last `:` as `:strength` if it is a valid
 // finite float and NOT a Windows drive letter (e.g. `C:\...`).
@@ -45,6 +51,11 @@ bool parse_lora_spec(const std::string& arg, LoraSpec& out, std::string* err_out
 // Returns empty string if the stem is not a recognized Krea-2 linear layer.
 std::string normalize_krea2_lora_key(const std::string& raw_stem);
 
+// Normalize a raw LoRA module stem into Qwen-Image-2.1-Turbo's canonical native key
+// (e.g. `transformer_blocks.0.attn.to_q`, `transformer_blocks.0.img_mlp.gate_layer`, `img_in`).
+// Returns empty string if the stem is not a recognized Qwen-Image-2.1 linear layer.
+std::string normalize_qwen21_lora_key(const std::string& raw_stem);
+
 // Owns memory-mapped LoRA Safetensors files and groups matched layer deltas by canonical native key.
 class LoraBundle {
 public:
@@ -54,7 +65,10 @@ public:
     LoraBundle(const LoraBundle&) = delete;
     LoraBundle& operator=(const LoraBundle&) = delete;
 
-    bool load(const std::vector<LoraSpec>& specs, std::string* err_out = nullptr);
+    bool load(
+        const std::vector<LoraSpec>& specs,
+        std::string* err_out = nullptr,
+        LoraArch arch = LoraArch::Krea2);
     void clear() noexcept;
 
     const std::vector<LoraLayerDelta>* find_deltas(const std::string& canonical_key) const noexcept;

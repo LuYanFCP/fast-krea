@@ -65,6 +65,7 @@ struct CliOptions {
     std::string neg_prompt;
     std::string output_path = "output.png";
     std::string model_dir = "models";
+    std::string qwen21_dir;
     std::string dit_path;
     std::string te_path;
     std::string tokenizer_dir;
@@ -89,6 +90,7 @@ struct CliOptions {
     bool serve = false;   // JSON-lines request/response server on stdin/stdout
     bool enable_prompt_cache = true; // Cache Qwen3-VL tapped hiddens in RAM + temp disk
     fk::LoraMode lora_mode = fk::LoraMode::Side; // side = runtime BF16 branch (default), merge = fuse at load
+    bool lora_mode_explicit = false;
 };
 
 // Two-tier Prompt Embedding Cache (in-memory map + temp-dir binary files) to skip Qwen3-VL
@@ -289,6 +291,7 @@ void print_usage(const char* argv0) {
         "  --tiled-vae                   Force tiled VAE decoding\n"
         "  --no-tiled-vae                Force untiled VAE decoding (fastest at 1024x1024)\n"
         "  --model-dir <dir>             Base models directory (default: models)\n"
+        "  --qwen21-dir <dir>            Override Qwen-Image-2.1-Turbo root directory\n"
         "  --model <krea2|qwen21>        Model family: krea2 (default) or qwen21 (Qwen-Image-2.1-Turbo T2I/I2I)\n"
         "  --ref-image <path>            Reference image for Qwen-Image-2.1 I2I editing (repeatable)\n"
         "  --dit <path>                  Override DiT safetensors path (NVFP4 / FP8_E4M3 / BF16)\n"
@@ -386,6 +389,10 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             const char* v = need(a.c_str());
             if (!v) return false;
             opt.model_dir = v;
+        } else if (a == "--qwen21-dir") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            opt.qwen21_dir = v;
         } else if (a == "--model") {
             const char* v = need(a.c_str());
             if (!v) return false;
@@ -437,6 +444,7 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
                 std::fprintf(stderr, "Invalid --lora-mode '%s' (expected 'merge' or 'side')\n", v);
                 return false;
             }
+            opt.lora_mode_explicit = true;
         } else if (a == "--serve") {
             opt.serve = true;
         } else if (!a.empty() && a[0] != '-') {
@@ -449,7 +457,9 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
 
     namespace fs = std::filesystem;
     if (opt.model_type == "qwen21") {
-        const fs::path base = fs::path(opt.model_dir) / "qwen_image_2.1_turbo";
+        const fs::path base = !opt.qwen21_dir.empty()
+            ? fs::path(opt.qwen21_dir)
+            : (fs::path(opt.model_dir) / "qwen_image_2.1_turbo");
         if (opt.dit_path.empty()) opt.dit_path = (base / "transformer").string();
         if (opt.te_path.empty()) opt.te_path = (base / "text_encoder" / "model.safetensors").string();
         if (opt.tokenizer_dir.empty()) opt.tokenizer_dir = (base / "processor").string();
@@ -711,10 +721,20 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
         for (int c : vis_token_counts) total_vis_slots += c;
         const int total_prefix_tokens = (tokens_out - total_vis_slots) + total_ref_latent_tokens;
 
+        const fk::LoraMode q21_lora_mode = opt.lora_mode_explicit ? opt.lora_mode : fk::LoraMode::Merge;
         fk::QwenImage21DitEngine dit;
-        if (!dit.load(opt.dit_path, opt.width, opt.height, std::max(64, total_prefix_tokens), opt.max_resident_blocks, &err)) {
+        if (!dit.load(opt.dit_path, opt.width, opt.height, std::max(64, total_prefix_tokens),
+                      opt.max_resident_blocks, &err, opt.loras, q21_lora_mode)) {
             std::fprintf(stderr, "Error loading Qwen-Image-2.1 DiT (%s): %s\n", opt.dit_path.c_str(), err.c_str());
             return 1;
+        }
+        if (!opt.loras.empty()) {
+            std::printf("[Stage 2/3] Qwen-Image-2.1 LoRA (%s): %zu file(s), matched=%zu, unmatched=%zu, "
+                        "merged=%zu layers, side=%zu layers (%.1f MiB VRAM)\n",
+                q21_lora_mode == fk::LoraMode::Merge ? "merge+side" : "side",
+                opt.loras.size(), dit.lora_matched_pairs(), dit.lora_unmatched_pairs(),
+                dit.lora_merged_layers(), dit.lora_side_layers(),
+                static_cast<double>(dit.lora_vram_bytes()) / (1024.0 * 1024.0));
         }
         void* d_prompt = nullptr;
         cudaMalloc(&d_prompt, emb_bytes);

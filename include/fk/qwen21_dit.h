@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fk/krea2_dit.h"
+#include "fk/lora.h"
 #include "fk/memory.h"
 #include "fk/safetensors.h"
 
@@ -211,13 +212,19 @@ public:
 
     // Load sharded or single-file DiT checkpoint with WDDM-safe VRAM planning for (height, width, max_text_len).
     // Pass max_resident_blocks >= 0 to cap resident blocks explicitly (-1 = auto from WddmVramBudget).
+    // Optional LoRAs:
+    //   - LoraMode::Merge (default for BF16): lossless GPU weight-space merge on resident misc + resident blocks,
+    //     and zero-host-RAM GPU BF16 side-branch on streamed blocks.
+    //   - LoraMode::Side: GPU BF16 side-branch on all transformer blocks (resident misc still merged).
     bool load(
         const std::string& dit_file_or_dir,
         int width,
         int height,
         int max_text_len = 512,
         int max_resident_blocks = -1,
-        std::string* err_out = nullptr);
+        std::string* err_out = nullptr,
+        const std::vector<LoraSpec>& loras = {},
+        LoraMode lora_mode = LoraMode::Merge);
 
     void unload() noexcept;
 
@@ -226,6 +233,11 @@ public:
     int num_resident_blocks() const noexcept { return num_resident_blocks_; }
     int num_streamed_blocks() const noexcept { return model_.config().num_layers - num_resident_blocks_; }
     double last_load_ms() const noexcept { return last_load_ms_; }
+    size_t lora_matched_pairs() const noexcept { return lora_matched_pairs_; }
+    size_t lora_unmatched_pairs() const noexcept { return lora_unmatched_pairs_; }
+    size_t lora_merged_layers() const noexcept { return lora_merged_layers_; }
+    size_t lora_side_layers() const noexcept { return lora_side_layers_; }
+    size_t lora_vram_bytes() const noexcept { return lora_vram_bytes_; }
 
     // Run full T2I flow-matching denoising loop:
     // - d_prompt_embeds_bf16: [text_len, 4096] BF16 on GPU (from Qwen3-VL-8B LastLayerPreNorm)
@@ -273,19 +285,60 @@ private:
     };
 
     struct ResidentPtrs {
-        const __nv_bfloat16* img_in = nullptr;
+        __nv_bfloat16* img_in = nullptr;
         const __nv_bfloat16* txt_in_norm = nullptr;
-        const __nv_bfloat16* txt_in_layer = nullptr;
-        const __nv_bfloat16* txt_out_layer = nullptr;
-        const __nv_bfloat16* time_linear_1 = nullptr;
-        const __nv_bfloat16* time_linear_2 = nullptr;
-        const __nv_bfloat16* modulation_1 = nullptr;
-        const __nv_bfloat16* norm_out_linear = nullptr;
-        const __nv_bfloat16* proj_out = nullptr;
+        __nv_bfloat16* txt_in_layer = nullptr;
+        __nv_bfloat16* txt_out_layer = nullptr;
+        __nv_bfloat16* time_linear_1 = nullptr;
+        __nv_bfloat16* time_linear_2 = nullptr;
+        __nv_bfloat16* modulation_1 = nullptr;
+        __nv_bfloat16* norm_out_linear = nullptr;
+        __nv_bfloat16* proj_out = nullptr;
+    };
+
+    struct Q21LoraBranch {
+        __nv_bfloat16* d_a = nullptr; // [rank, in_features]
+        __nv_bfloat16* d_b = nullptr; // [out_features, rank]
+        int rank = 0;
+        int out_features = 0;
+        int in_features = 0;
+        float scale = 1.0f;
+    };
+
+    struct Q21BlockLora {
+        std::vector<Q21LoraBranch> to_q;
+        std::vector<Q21LoraBranch> to_k;
+        std::vector<Q21LoraBranch> to_v;
+        std::vector<Q21LoraBranch> to_out;
+        std::vector<Q21LoraBranch> mlp_gate;
+        std::vector<Q21LoraBranch> mlp_proj;
+        std::vector<Q21LoraBranch> mlp_out;
     };
 
     void pack_block_to_host(int blk_idx, uint8_t* dst) const;
     bool ensure_workspace(int text_len, int h_lat, int w_lat, std::string* err_out);
+    bool ensure_lora_scratch(int seq_m, std::string* err_out);
+    bool merge_lora_to_bf16_weight(
+        const std::string& canonical_key,
+        const LoraBundle& bundle,
+        __nv_bfloat16* d_w,
+        int out_features,
+        int in_features,
+        std::string* err_out);
+    bool upload_lora_side_branches(
+        const std::string& canonical_key,
+        const LoraBundle& bundle,
+        int out_features,
+        int in_features,
+        std::vector<Q21LoraBranch>& dst,
+        std::string* err_out);
+    bool apply_lora_branches(
+        const std::vector<Q21LoraBranch>& branches,
+        const __nv_bfloat16* d_x,
+        __nv_bfloat16* d_y,
+        int seq_m,
+        cudaStream_t stream,
+        std::string* err_out);
     bool run_block(
         const uint8_t* d_blk_base,
         int layer_idx,
@@ -346,6 +399,15 @@ private:
     float* d_rope_sin_ = nullptr;            // [L_total, 64]
 
     cudaStream_t compute_stream_ = nullptr;
+    std::vector<Q21BlockLora> block_loras_;
+    __nv_bfloat16* d_lora_scratch_ = nullptr;
+    size_t lora_scratch_elems_ = 0;
+    int lora_max_rank_ = 0;
+    size_t lora_matched_pairs_ = 0;
+    size_t lora_unmatched_pairs_ = 0;
+    size_t lora_merged_layers_ = 0;
+    size_t lora_side_layers_ = 0;
+    size_t lora_vram_bytes_ = 0;
     double last_load_ms_ = 0.0;
     bool loaded_ = false;
 };
