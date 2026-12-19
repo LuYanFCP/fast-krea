@@ -156,6 +156,7 @@ public:
     bool bind(const ShardedSafetensors& st, std::string* err_out = nullptr);
 
     bool is_bound() const noexcept { return bound_; }
+    bool is_fp8() const noexcept { return is_fp8_; }
     const QwenImage21Config& config() const noexcept { return cfg_; }
     const QwenImage21ResidentDesc& resident() const noexcept { return resident_; }
     const std::vector<QwenImage21BlockDesc>& blocks() const noexcept { return blocks_; }
@@ -183,6 +184,7 @@ private:
     QwenImage21ResidentDesc resident_;
     std::vector<QwenImage21BlockDesc> blocks_;
     size_t bound_tensor_count_ = 0;
+    bool is_fp8_ = false;
     bool bound_ = false;
 };
 
@@ -229,6 +231,7 @@ public:
     void unload() noexcept;
 
     bool is_loaded() const noexcept { return loaded_; }
+    bool is_fp8() const noexcept { return model_.is_fp8(); }
     const QwenImage21DitModel& model() const noexcept { return model_; }
     int num_resident_blocks() const noexcept { return num_resident_blocks_; }
     int num_streamed_blocks() const noexcept { return model_.config().num_layers - num_resident_blocks_; }
@@ -295,6 +298,14 @@ private:
         size_t mlp_gate = 0;
         size_t mlp_proj = 0;
         size_t mlp_out = 0;
+        // FP8 row-wise F32 scale offsets (0 when BF16)
+        size_t scale_q = 0;
+        size_t scale_k = 0;
+        size_t scale_v = 0;
+        size_t scale_out = 0;
+        size_t scale_gate = 0;
+        size_t scale_proj = 0;
+        size_t scale_mlpout = 0;
         size_t total_bytes = 0;
     };
 
@@ -378,6 +389,7 @@ private:
 
     uint8_t* d_resident_misc_ = nullptr;
     uint8_t* d_resident_blocks_ = nullptr;
+    __nv_bfloat16* d_fp8_w_tmp_ = nullptr; // Reusable BF16 staging buffer for FP8 row-wise dequant
     int num_resident_blocks_ = 0;
     size_t resident_vram_bytes_ = 0;
 

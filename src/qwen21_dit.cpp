@@ -51,6 +51,61 @@ bool bind_bf16_linear(
     return true;
 }
 
+bool bind_bf16_or_fp8_linear(
+    const ShardedSafetensors& st,
+    const std::string& stem,
+    int expected_out,
+    int expected_in,
+    LinearWeightDesc& out_desc,
+    size_t& bound_count,
+    bool& seen_fp8,
+    std::string* err_out) {
+    const std::string w_bf16 = stem + ".weight";
+    if (st.find(w_bf16)) {
+        return bind_bf16_linear(st, w_bf16, expected_out, expected_in, out_desc, bound_count, err_out);
+    }
+
+    const std::string w_fp8 = stem + "._weight_qdata";
+    const std::string s_fp8 = stem + "._weight_scale";
+    const TensorInfo* iw = st.find(w_fp8);
+    const TensorInfo* is = st.find(s_fp8);
+    if (!iw || !is) {
+        if (err_out) {
+            *err_out = "Missing tensor in Qwen-Image-2.1 DiT: expected " + w_bf16 +
+                       " or (" + w_fp8 + " + " + s_fp8 + ")";
+        }
+        return false;
+    }
+    if (iw->dtype != DType::F8_E4M3) {
+        if (err_out) *err_out = "Unexpected dtype for " + w_fp8 + ": expected F8_E4M3, got " + dtype_name(iw->dtype);
+        return false;
+    }
+    if (is->dtype != DType::F32) {
+        if (err_out) *err_out = "Unexpected dtype for " + s_fp8 + ": expected F32, got " + dtype_name(is->dtype);
+        return false;
+    }
+    if (iw->shape.size() != 2 || iw->shape[0] != expected_out || iw->shape[1] != expected_in) {
+        if (err_out) *err_out = "Shape mismatch for " + w_fp8;
+        return false;
+    }
+    if (is->numel() != static_cast<size_t>(expected_out)) {
+        if (err_out) *err_out = "Scale shape mismatch for " + s_fp8 + ": expected " + std::to_string(expected_out) + " rows";
+        return false;
+    }
+
+    out_desc = LinearWeightDesc{};
+    out_desc.weight_name = w_fp8;
+    out_desc.scale_name = s_fp8;
+    out_desc.format = QuantFormat::FP8_E4M3;
+    out_desc.out_features = expected_out;
+    out_desc.in_features = expected_in;
+    out_desc.weight_bytes = static_cast<size_t>(iw->nbytes());
+    out_desc.scale_bytes = static_cast<size_t>(is->nbytes());
+    bound_count += 2;
+    seen_fp8 = true;
+    return true;
+}
+
 bool bind_bf16_vec1d(
     const ShardedSafetensors& st,
     const std::string& name,
@@ -201,6 +256,7 @@ QwenImage21RopeIds build_qwen21_i2i_rope_ids(
 
 bool QwenImage21DitModel::bind(const ShardedSafetensors& st, std::string* err_out) {
     bound_ = false;
+    is_fp8_ = false;
     bound_tensor_count_ = 0;
     resident_ = QwenImage21ResidentDesc{};
     blocks_.clear();
@@ -213,15 +269,15 @@ bool QwenImage21DitModel::bind(const ShardedSafetensors& st, std::string* err_ou
     const int D = cfg_.hidden_size;
     const int F = cfg_.ffn_hidden_size();
 
-    if (!bind_bf16_linear(st, "img_in.weight", D, cfg_.in_channels, resident_.img_in, bound_tensor_count_, err_out) ||
+    if (!bind_bf16_or_fp8_linear(st, "img_in", D, cfg_.in_channels, resident_.img_in, bound_tensor_count_, is_fp8_, err_out) ||
         !bind_bf16_vec1d(st, "txt_in.text_norm.weight", cfg_.context_in_dim, resident_.txt_in_norm, resident_.extra_bytes, bound_tensor_count_, err_out) ||
-        !bind_bf16_linear(st, "txt_in.in_layer.weight", D, cfg_.context_in_dim, resident_.txt_in_layer, bound_tensor_count_, err_out) ||
-        !bind_bf16_linear(st, "txt_in.out_layer.weight", D, D, resident_.txt_out_layer, bound_tensor_count_, err_out) ||
-        !bind_bf16_linear(st, "time_text_embed.timestep_embedder.linear_1.weight", D, cfg_.time_freq_dim, resident_.time_linear_1, bound_tensor_count_, err_out) ||
-        !bind_bf16_linear(st, "time_text_embed.timestep_embedder.linear_2.weight", D, D, resident_.time_linear_2, bound_tensor_count_, err_out) ||
-        !bind_bf16_linear(st, "modulation.1.weight", cfg_.mod_chunks * D, D, resident_.modulation_1, bound_tensor_count_, err_out) ||
-        !bind_bf16_linear(st, "norm_out.linear.weight", D, D, resident_.norm_out_linear, bound_tensor_count_, err_out) ||
-        !bind_bf16_linear(st, "proj_out.weight", cfg_.out_channels, D, resident_.proj_out, bound_tensor_count_, err_out)) {
+        !bind_bf16_or_fp8_linear(st, "txt_in.in_layer", D, cfg_.context_in_dim, resident_.txt_in_layer, bound_tensor_count_, is_fp8_, err_out) ||
+        !bind_bf16_or_fp8_linear(st, "txt_in.out_layer", D, D, resident_.txt_out_layer, bound_tensor_count_, is_fp8_, err_out) ||
+        !bind_bf16_or_fp8_linear(st, "time_text_embed.timestep_embedder.linear_1", D, cfg_.time_freq_dim, resident_.time_linear_1, bound_tensor_count_, is_fp8_, err_out) ||
+        !bind_bf16_or_fp8_linear(st, "time_text_embed.timestep_embedder.linear_2", D, D, resident_.time_linear_2, bound_tensor_count_, is_fp8_, err_out) ||
+        !bind_bf16_or_fp8_linear(st, "modulation.1", cfg_.mod_chunks * D, D, resident_.modulation_1, bound_tensor_count_, is_fp8_, err_out) ||
+        !bind_bf16_or_fp8_linear(st, "norm_out.linear", D, D, resident_.norm_out_linear, bound_tensor_count_, is_fp8_, err_out) ||
+        !bind_bf16_or_fp8_linear(st, "proj_out", cfg_.out_channels, D, resident_.proj_out, bound_tensor_count_, is_fp8_, err_out)) {
         return false;
     }
 
@@ -233,13 +289,13 @@ bool QwenImage21DitModel::bind(const ShardedSafetensors& st, std::string* err_ou
 
         if (!bind_bf16_vec1d(st, blk.prefix + ".attn.norm_q.weight", cfg_.head_dim, blk.norm_q, blk.norm_bytes, bound_tensor_count_, err_out) ||
             !bind_bf16_vec1d(st, blk.prefix + ".attn.norm_k.weight", cfg_.head_dim, blk.norm_k, blk.norm_bytes, bound_tensor_count_, err_out) ||
-            !bind_bf16_linear(st, blk.prefix + ".attn.to_q.weight", D, D, blk.attn_to_q, bound_tensor_count_, err_out) ||
-            !bind_bf16_linear(st, blk.prefix + ".attn.to_k.weight", D, D, blk.attn_to_k, bound_tensor_count_, err_out) ||
-            !bind_bf16_linear(st, blk.prefix + ".attn.to_v.weight", D, D, blk.attn_to_v, bound_tensor_count_, err_out) ||
-            !bind_bf16_linear(st, blk.prefix + ".attn.to_out.0.weight", D, D, blk.attn_to_out, bound_tensor_count_, err_out) ||
-            !bind_bf16_linear(st, blk.prefix + ".img_mlp.gate_layer.weight", F, D, blk.mlp_gate, bound_tensor_count_, err_out) ||
-            !bind_bf16_linear(st, blk.prefix + ".img_mlp.proj.weight", F, D, blk.mlp_proj, bound_tensor_count_, err_out) ||
-            !bind_bf16_linear(st, blk.prefix + ".img_mlp.out.weight", D, F, blk.mlp_out, bound_tensor_count_, err_out)) {
+            !bind_bf16_or_fp8_linear(st, blk.prefix + ".attn.to_q", D, D, blk.attn_to_q, bound_tensor_count_, is_fp8_, err_out) ||
+            !bind_bf16_or_fp8_linear(st, blk.prefix + ".attn.to_k", D, D, blk.attn_to_k, bound_tensor_count_, is_fp8_, err_out) ||
+            !bind_bf16_or_fp8_linear(st, blk.prefix + ".attn.to_v", D, D, blk.attn_to_v, bound_tensor_count_, is_fp8_, err_out) ||
+            !bind_bf16_or_fp8_linear(st, blk.prefix + ".attn.to_out.0", D, D, blk.attn_to_out, bound_tensor_count_, is_fp8_, err_out) ||
+            !bind_bf16_or_fp8_linear(st, blk.prefix + ".img_mlp.gate_layer", F, D, blk.mlp_gate, bound_tensor_count_, is_fp8_, err_out) ||
+            !bind_bf16_or_fp8_linear(st, blk.prefix + ".img_mlp.proj", F, D, blk.mlp_proj, bound_tensor_count_, is_fp8_, err_out) ||
+            !bind_bf16_or_fp8_linear(st, blk.prefix + ".img_mlp.out", D, F, blk.mlp_out, bound_tensor_count_, is_fp8_, err_out)) {
             return false;
         }
     }
