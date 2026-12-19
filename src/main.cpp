@@ -852,11 +852,67 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
         int drop_prefix = 0;
         std::vector<uint8_t> vlm_img_mask;
         std::vector<int32_t> tok_ids;
-        if (is_i2i) {
-            tok_ids = tokenizer.encode_qwen21_i2i_prompt(prompt, vis_token_counts, &drop_prefix, &vlm_img_mask);
+        std::vector<float> q21_token_weights;
+        const fk::ParsedPrompt q21_parsed = fk::parse_prompt_weights(prompt);
+        if (!q21_parsed.has_weights) {
+            if (is_i2i) {
+                tok_ids = tokenizer.encode_qwen21_i2i_prompt(prompt, vis_token_counts, &drop_prefix, &vlm_img_mask);
+            } else {
+                tok_ids = tokenizer.encode_qwen21_t2i_prompt(prompt, &drop_prefix);
+                vlm_img_mask.assign(tok_ids.size() - static_cast<size_t>(drop_prefix), 0);
+            }
         } else {
-            tok_ids = tokenizer.encode_qwen21_t2i_prompt(prompt, &drop_prefix);
-            vlm_img_mask.assign(tok_ids.size() - static_cast<size_t>(drop_prefix), 0);
+            const auto sys_ids = tokenizer.encode(fk::Qwen3Tokenizer::kQwen21SystemBlock);
+            drop_prefix = static_cast<int>(sys_ids.size());
+            tok_ids = tokenizer.encode(fk::Qwen3Tokenizer::kQwen21PromptPrefix);
+            if (is_i2i) {
+                for (size_t i = 0; i < vis_token_counts.size(); ++i) {
+                    const std::string tag = (i == 0 ? "<image1>" : (" <image" + std::to_string(i + 1) + ">"));
+                    const auto tag_ids = tokenizer.encode(tag);
+                    tok_ids.insert(tok_ids.end(), tag_ids.begin(), tag_ids.end());
+                    tok_ids.push_back(fk::Qwen3Tokenizer::kVisionStartId);
+                    for (int p = 0; p < vis_token_counts[i]; ++p) {
+                        tok_ids.push_back(fk::Qwen3Tokenizer::kImagePadId);
+                    }
+                    tok_ids.push_back(fk::Qwen3Tokenizer::kVisionEndId);
+                }
+            }
+            const size_t pre_user_out = (tok_ids.size() > static_cast<size_t>(drop_prefix))
+                                            ? (tok_ids.size() - static_cast<size_t>(drop_prefix))
+                                            : 0;
+            q21_token_weights.assign(pre_user_out, 1.0f);
+
+            const auto suffix_ids = tokenizer.encode(fk::Qwen3Tokenizer::kQwen21PromptSuffix);
+            const size_t max_user = is_i2i
+                ? static_cast<size_t>(1024)
+                : ((static_cast<size_t>(1024) > pre_user_out + suffix_ids.size())
+                       ? (static_cast<size_t>(1024) - pre_user_out - suffix_ids.size())
+                       : 0);
+            size_t user_count = 0;
+            for (const auto& seg : q21_parsed.segments) {
+                if (user_count >= max_user) break;
+                const auto seg_ids = tokenizer.encode(seg.text);
+                for (int32_t tid : seg_ids) {
+                    if (user_count >= max_user) break;
+                    tok_ids.push_back(tid);
+                    q21_token_weights.push_back(seg.weight);
+                    ++user_count;
+                }
+            }
+            tok_ids.insert(tok_ids.end(), suffix_ids.begin(), suffix_ids.end());
+            q21_token_weights.insert(q21_token_weights.end(), suffix_ids.size(), 1.0f);
+
+            const size_t n_out = (tok_ids.size() > static_cast<size_t>(drop_prefix))
+                                     ? (tok_ids.size() - static_cast<size_t>(drop_prefix))
+                                     : 0;
+            vlm_img_mask.resize(n_out, 0);
+            if (is_i2i) {
+                for (size_t i = 0; i < n_out; ++i) {
+                    vlm_img_mask[i] = (tok_ids[static_cast<size_t>(drop_prefix) + i] == fk::Qwen3Tokenizer::kImagePadId) ? 1 : 0;
+                }
+            }
+            std::printf("[PromptWeight] Qwen-Image-2.1 active (%zu segments, %zu out tokens)\n",
+                        q21_parsed.segments.size(), n_out);
         }
         const int tokens_in = static_cast<int>(tok_ids.size());
         const int tokens_out = tokens_in - drop_prefix;
@@ -906,6 +962,12 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
             cudaMemcpy(h_prompt_embeds.data(), d_emb, emb_bytes, cudaMemcpyDeviceToHost);
             cudaFree(d_emb);
             encoder.unload();
+            if (q21_parsed.has_weights) {
+                const float rscale = fk::apply_token_weights_bf16(
+                    reinterpret_cast<uint16_t*>(h_prompt_embeds.data()),
+                    tokens_out, 4096, q21_token_weights, /*preserve_rms=*/true);
+                std::printf("[PromptWeight] Applied Qwen-Image-2.1 token weights (rms_scale=%.4f)\n", rscale);
+            }
             res.te_ms = elapsed_ms(t_te0, Clock::now());
             if (!is_i2i) {
                 prompt_cache.put("qwen21|" + prompt, tokens_in, tokens_out, h_prompt_embeds.data(), emb_bytes);
