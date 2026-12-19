@@ -135,6 +135,7 @@ class Qwen21LaunchConfig:
 
     model_dir: str = ""
     qwen21_dir: str = ""
+    dit_path: str = ""
     loras: List[Tuple[str, float]] = field(default_factory=list)
     lora_mode: str = "merge"
     max_resident_blocks: int = -1
@@ -146,6 +147,8 @@ class Qwen21LaunchConfig:
             args += ["--model-dir", str(self.model_dir)]
         if self.qwen21_dir:
             args += ["--qwen21-dir", str(self.qwen21_dir)]
+        if self.dit_path:
+            args += ["--dit", str(self.dit_path)]
         if self.loras:
             for path, strength in self.loras:
                 if path:
@@ -164,6 +167,7 @@ class Qwen21LaunchConfig:
                 "model": "qwen21",
                 "model_dir": self.model_dir,
                 "qwen21_dir": self.qwen21_dir,
+                "dit_path": self.dit_path,
                 "loras": [[p, round(float(s), 6)] for p, s in self.loras],
                 "lora_mode": self.lora_mode,
                 "max_resident_blocks": int(self.max_resident_blocks),
@@ -459,6 +463,7 @@ class EngineManager:
         max_resident_blocks: int = -1,
         tiled_vae: int = -1,
         prompt_cache: bool = True,
+        dit_path: str = "",
         exe_hint: str = "",
         timeout: float = REQUEST_TIMEOUT,
         allow_oneshot_fallback: bool = True,
@@ -477,6 +482,7 @@ class EngineManager:
         launch = Qwen21LaunchConfig(
             model_dir=str(model_dir),
             qwen21_dir=str(qwen21_dir),
+            dit_path=str(dit_path),
             loras=[(str(p), float(s)) for p, s in (loras or []) if p],
             lora_mode=lora_mode if lora_mode in ("merge", "side") else "merge",
             max_resident_blocks=int(max_resident_blocks),

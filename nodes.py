@@ -645,6 +645,7 @@ class FastQwen21Sampler:
                 "mask": ("MASK",),
                 "mask_blur": ("INT", {"default": 1, "min": 0, "max": 8, "step": 1}),
                 "batch_size": ("INT", {"default": 1, "min": 1, "max": 16, "step": 1}),
+                "dit_precision": (["auto", "fp8", "bf16"], {"default": "auto"}),
             },
         }
 
@@ -675,6 +676,7 @@ class FastQwen21Sampler:
         mask=None,
         mask_blur=1,
         batch_size=1,
+        dit_precision="auto",
     ):
         if not str(prompt).strip():
             raise FastKreaError("prompt is empty")
@@ -683,11 +685,30 @@ class FastQwen21Sampler:
             globals()["free_comfy_vram"]()
 
         qdir = resolve_qwen21_dir(qwen21_dir)
-        if not Path(qdir).is_dir():
+        qdir_path = Path(qdir)
+        if not qdir_path.is_dir():
             raise FastKreaError(
                 f"qwen21_dir not found: '{qwen21_dir}' "
                 f"(checked {Path(default_model_dir()) / qwen21_dir} and {plugin_model_dir() / qwen21_dir})"
             )
+
+        dit_path = ""
+        prec = str(dit_precision or "auto").lower()
+        if prec in ("auto", "fp8"):
+            fp8_cand = qdir_path / "Qwen-Image-2.1-Turbo-FP8.safetensors"
+            if not fp8_cand.is_file():
+                matches = sorted(qdir_path.glob("*FP8*.safetensors")) + sorted(qdir_path.glob("*fp8*.safetensors"))
+                if matches:
+                    fp8_cand = matches[0]
+            if fp8_cand.is_file():
+                dit_path = str(fp8_cand.resolve())
+                prec = "fp8"
+            elif prec == "fp8":
+                raise FastKreaError(
+                    f"dit_precision='fp8' requested, but no FP8 .safetensors found in {qdir_path}"
+                )
+            else:
+                prec = "bf16"
 
         n_batch = max(1, min(16, int(batch_size)))
         out_dir = temp_dir()
@@ -741,6 +762,7 @@ class FastQwen21Sampler:
                     max_resident_blocks=int(max_resident_blocks),
                     tiled_vae={"auto": -1, "on": 1, "off": 0}[tiled_vae],
                     prompt_cache=bool(prompt_cache),
+                    dit_path=dit_path,
                     exe_hint=str(executable).strip(),
                     on_progress=on_progress,
                 )
@@ -751,7 +773,7 @@ class FastQwen21Sampler:
             elapsed = time.time() - t0
             res_status = format_residency_status(ENGINE.ready_info(), reply)
             status_line = (
-                f"Qwen-Image-2.1 ({reply.get('mode', 'qwen21')}) generated "
+                f"Qwen-Image-2.1 [{prec}] ({reply.get('mode', 'qwen21')}) generated "
                 f"{n_batch}x {width}x{height} in {elapsed:.2f}s "
                 f"(refs={len(ref_paths)}, mask={bool(mask_path)}, loras={len(lora_list)}, "
                 f"lora_mode={lora_mode}, lora_scale={eff_scale:.2f}, {res_status})"
