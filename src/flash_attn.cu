@@ -1323,6 +1323,62 @@ void flash_attn_fp8_bf16(
     }
 }
 
+void flash_attn_rect_fp8_bf16(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    __nv_bfloat16* out,
+    int batch_size,
+    int seq_len_q,
+    int seq_len_kv,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    bool causal,
+    float scale,
+    cudaStream_t stream,
+    int causal_q_offset) {
+    if (batch_size <= 0 || seq_len_q <= 0 || seq_len_kv <= 0 || num_q_heads <= 0) return;
+    if (head_dim != kHeadDim || causal) {
+        flash_attn_rect_bf16(q, k, v, out, batch_size, seq_len_q, seq_len_kv,
+                             num_q_heads, num_kv_heads, head_dim, causal, scale, stream, causal_q_offset);
+        return;
+    }
+    if (scale <= 0.0f) scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    const int num_kv_tiles = (seq_len_kv + kBc - 1) / kBc;
+    const size_t total_tiles = static_cast<size_t>(batch_size) * num_kv_heads * num_kv_tiles;
+    const size_t tile_bytes = total_tiles * kBc * kHeadDim;
+    const size_t scale_bytes = ((total_tiles * sizeof(float)) + 255ULL) & ~255ULL;
+    const size_t total_bytes = tile_bytes * 2ULL + scale_bytes * 2ULL;
+
+    uint8_t* scratch = get_attn_scratch().ensure(total_bytes);
+    if (!scratch) {
+        flash_attn_rect_bf16(q, k, v, out, batch_size, seq_len_q, seq_len_kv,
+                             num_q_heads, num_kv_heads, head_dim, false, scale, stream, 0);
+        return;
+    }
+
+    uint8_t* d_k_fp8  = scratch;
+    uint8_t* d_vt_fp8 = scratch + tile_bytes;
+    float* d_ks       = reinterpret_cast<float*>(scratch + tile_bytes * 2ULL);
+    float* d_vs       = reinterpret_cast<float*>(scratch + tile_bytes * 2ULL + scale_bytes);
+
+    dim3 prep_grid(num_kv_tiles, num_kv_heads, batch_size);
+    prep_kv_bf16_to_fp8_tiled_kernel<<<prep_grid, 256, 0, stream>>>(
+        k, v, d_k_fp8, d_vt_fp8, d_ks, d_vs, seq_len_kv, num_kv_heads, seq_len_kv, num_kv_tiles);
+
+    constexpr float kLog2E = 1.4426950408889634f;
+    const float scale_log2e = scale * kLog2E;
+
+    constexpr int kNumWarps = 4;
+    constexpr int kBr = kNumWarps * 16;
+    dim3 grid((seq_len_q + kBr - 1) / kBr, num_q_heads, batch_size);
+    dim3 block(kNumWarps * 32);
+    flash_attn_d128_fp8_tiled_kernel<false, kNumWarps><<<grid, block, 0, stream>>>(
+        q, d_k_fp8, d_vt_fp8, d_ks, d_vs, out, seq_len_q, num_q_heads, num_kv_heads, seq_len_kv, num_kv_tiles, scale_log2e);
+}
+
 void naive_sdpa_ref_bf16(
     const __nv_bfloat16* q,
     const __nv_bfloat16* k,

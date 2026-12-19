@@ -236,6 +236,55 @@ __global__ void q21_swiglu_inplace_bf16_kernel(
     gate[i] = __float2bfloat16((g / (1.0f + expf(-g))) * u);
 }
 
+// Vectorized split of packed QKV [seq_m, 3*D] -> q[seq_m, D], k[seq_m, D], v[seq_m, D]
+// Uses uint4 (8 BF16 elements per transaction). Requires D % 8 == 0 (4096 % 8 == 0).
+__global__ void q21_split_qkv_bf16_kernel(
+    const uint4* __restrict__ qkv,
+    uint4* __restrict__ q,
+    uint4* __restrict__ k,
+    uint4* __restrict__ v,
+    int seq_m,
+    int d_vec) {
+    const size_t total = static_cast<size_t>(seq_m) * static_cast<size_t>(d_vec);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int row = static_cast<int>(idx / static_cast<size_t>(d_vec));
+    const int col = static_cast<int>(idx - static_cast<size_t>(row) * static_cast<size_t>(d_vec));
+    const size_t src_base = static_cast<size_t>(row) * static_cast<size_t>(3 * d_vec) + static_cast<size_t>(col);
+    q[idx] = qkv[src_base];
+    k[idx] = qkv[src_base + static_cast<size_t>(d_vec)];
+    v[idx] = qkv[src_base + static_cast<size_t>(2 * d_vec)];
+}
+
+// Vectorized fused SwiGLU on packed Gate+Proj [seq_m, 2*F] -> out[seq_m, F]
+// Uses uint4 (8 BF16 elements per transaction). Requires F % 8 == 0 (12288 % 8 == 0).
+__global__ void q21_swiglu_packed_bf16_kernel(
+    const uint4* __restrict__ gate_up,
+    uint4* __restrict__ out,
+    int seq_m,
+    int f_vec) {
+    const size_t total = static_cast<size_t>(seq_m) * static_cast<size_t>(f_vec);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int row = static_cast<int>(idx / static_cast<size_t>(f_vec));
+    const int col = static_cast<int>(idx - static_cast<size_t>(row) * static_cast<size_t>(f_vec));
+    const size_t src_base = static_cast<size_t>(row) * static_cast<size_t>(2 * f_vec) + static_cast<size_t>(col);
+
+    const uint4 gv = gate_up[src_base];
+    const uint4 uv = gate_up[src_base + static_cast<size_t>(f_vec)];
+    const __nv_bfloat16* gb = reinterpret_cast<const __nv_bfloat16*>(&gv);
+    const __nv_bfloat16* ub = reinterpret_cast<const __nv_bfloat16*>(&uv);
+    uint4 ov;
+    __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&ov);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float g = __bfloat162float(gb[i]);
+        const float u = __bfloat162float(ub[i]);
+        ob[i] = __float2bfloat16((g / (1.0f + expf(-g))) * u);
+    }
+    out[idx] = ov;
+}
+
 // Cast FP32 -> BF16
 __global__ void q21_f32_to_bf16_kernel(
     const float* __restrict__ src,
@@ -961,15 +1010,32 @@ bool QwenImage21DitEngine::run_block(
     q21_layernorm_modulate_bf16_kernel<<<seq_m, 256, 0, stream>>>(
         d_h, scale1_real, scale1_zero, d_xmod_, D, is_prefill ? prefix_len : 0, cfg.eps);
 
-    // 2. Q, K, V projections
+    // 2. Q, K, V projections (fused 3-in-1 QKV GEMM using dead d_mlp_gate_ [L_tot, 3*D] buffer, 0 extra VRAM)
     // In cached decode mode, write K and V directly at offset `prefix_len * D` so [cached_prefix, target] is contiguous!
     __nv_bfloat16* k_dst = is_prefill ? d_k_ : (d_k_ + static_cast<size_t>(prefix_len) * D);
     __nv_bfloat16* v_dst = is_prefill ? d_v_ : (d_v_ + static_cast<size_t>(prefix_len) * D);
 
-    if (!cublas_.gemm_bf16(seq_m, D, D, d_xmod_, w_q, d_q_, 1.0f, 0.0f, nullptr, stream, err_out) ||
-        !cublas_.gemm_bf16(seq_m, D, D, d_xmod_, w_k, k_dst, 1.0f, 0.0f, nullptr, stream, err_out) ||
-        !cublas_.gemm_bf16(seq_m, D, D, d_xmod_, w_v, v_dst, 1.0f, 0.0f, nullptr, stream, err_out)) {
-        return false;
+    const bool qkv_contiguous = (blk_layout_.to_k == blk_layout_.to_q + static_cast<size_t>(D) * D * 2ULL) &&
+                                (blk_layout_.to_v == blk_layout_.to_k + static_cast<size_t>(D) * D * 2ULL) &&
+                                ((D % 8) == 0);
+    if (qkv_contiguous) {
+        if (!cublas_.gemm_bf16(seq_m, 3 * D, D, d_xmod_, w_q, d_mlp_gate_, 1.0f, 0.0f, nullptr, stream, err_out)) {
+            return false;
+        }
+        const int d_vec = D / 8;
+        const size_t qkv_vec_n = static_cast<size_t>(seq_m) * static_cast<size_t>(d_vec);
+        q21_split_qkv_bf16_kernel<<<static_cast<int>((qkv_vec_n + 255ULL) / 256ULL), 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(d_mlp_gate_),
+            reinterpret_cast<uint4*>(d_q_),
+            reinterpret_cast<uint4*>(k_dst),
+            reinterpret_cast<uint4*>(v_dst),
+            seq_m, d_vec);
+    } else {
+        if (!cublas_.gemm_bf16(seq_m, D, D, d_xmod_, w_q, d_q_, 1.0f, 0.0f, nullptr, stream, err_out) ||
+            !cublas_.gemm_bf16(seq_m, D, D, d_xmod_, w_k, k_dst, 1.0f, 0.0f, nullptr, stream, err_out) ||
+            !cublas_.gemm_bf16(seq_m, D, D, d_xmod_, w_v, v_dst, 1.0f, 0.0f, nullptr, stream, err_out)) {
+            return false;
+        }
     }
     const Q21BlockLora* blk_lora =
         (!block_loras_.empty() && layer_idx < static_cast<int>(block_loras_.size()))
@@ -1014,9 +1080,9 @@ bool QwenImage21DitEngine::run_block(
                     seg.is_text, 0.0f, stream, seg.is_text ? seg.start : 0);
             }
         }
-        // Target image: bidirectional over image + attends to all prefix tokens
+        // Target image: bidirectional over image + attends to all prefix tokens (SM120 FP8 FlashAttention)
         const int img_len = seq_m - prefix_len;
-        flash_attn_rect_bf16(
+        flash_attn_rect_fp8_bf16(
             d_q_ + static_cast<size_t>(prefix_len) * D,
             d_k_, d_v_,
             d_attn_out_ + static_cast<size_t>(prefix_len) * D,
@@ -1027,8 +1093,8 @@ bool QwenImage21DitEngine::run_block(
             cudaMemcpyAsync(d_k_, layer_cache_k, kv_prefix_bytes, cudaMemcpyDeviceToDevice, stream);
             cudaMemcpyAsync(d_v_, layer_cache_v, kv_prefix_bytes, cudaMemcpyDeviceToDevice, stream);
         }
-        // Target image attends to full [cached_prefix, target]
-        flash_attn_rect_bf16(d_q_, d_k_, d_v_, d_attn_out_, 1, seq_m, prefix_len + seq_m, H, H, 128, false, 0.0f, stream, 0);
+        // Target image attends to full [cached_prefix, target] (SM120 FP8 FlashAttention)
+        flash_attn_rect_fp8_bf16(d_q_, d_k_, d_v_, d_attn_out_, 1, seq_m, prefix_len + seq_m, H, H, 128, false, 0.0f, stream, 0);
     }
 
     // 5. Attention output projection + tanh-gated residual
@@ -1047,24 +1113,44 @@ bool QwenImage21DitEngine::run_block(
         d_h, scale2_real, scale2_zero, d_xmod_, D, is_prefill ? prefix_len : 0, cfg.eps);
 
     // 7. SwiGLU MLP: out(silu(gate_layer(x)) * proj(x)) + tanh-gated residual
-    if (!cublas_.gemm_bf16(seq_m, F, D, d_xmod_, w_gate, d_mlp_gate_, 1.0f, 0.0f, nullptr, stream, err_out) ||
-        !cublas_.gemm_bf16(seq_m, F, D, d_xmod_, w_proj, d_mlp_up_, 1.0f, 0.0f, nullptr, stream, err_out)) {
-        return false;
-    }
-    if (blk_lora) {
-        if (!apply_lora_branches(blk_lora->mlp_gate, d_xmod_, d_mlp_gate_, seq_m, stream, err_out) ||
-            !apply_lora_branches(blk_lora->mlp_proj, d_xmod_, d_mlp_up_, seq_m, stream, err_out)) {
+    // Fused 2-in-1 Gate+Proj GEMM into contiguous [d_mlp_gate_, d_mlp_up_] -> packed SwiGLU into dead [d_q_, d_k_, d_v_] (0 extra VRAM)
+    const bool mlp_has_side = blk_lora && (!blk_lora->mlp_gate.empty() || !blk_lora->mlp_proj.empty());
+    const bool mlp_contiguous = !mlp_has_side &&
+                                (blk_layout_.mlp_proj == blk_layout_.mlp_gate + static_cast<size_t>(F) * D * 2ULL) &&
+                                ((F % 8) == 0) &&
+                                (F == 3 * D);
+    __nv_bfloat16* mlp_act = d_mlp_gate_;
+    if (mlp_contiguous) {
+        if (!cublas_.gemm_bf16(seq_m, 2 * F, D, d_xmod_, w_gate, d_mlp_gate_, 1.0f, 0.0f, nullptr, stream, err_out)) {
             return false;
         }
+        const int f_vec = F / 8;
+        const size_t mlp_vec_n = static_cast<size_t>(seq_m) * static_cast<size_t>(f_vec);
+        q21_swiglu_packed_bf16_kernel<<<static_cast<int>((mlp_vec_n + 255ULL) / 256ULL), 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(d_mlp_gate_),
+            reinterpret_cast<uint4*>(d_q_),
+            seq_m, f_vec);
+        mlp_act = d_q_;
+    } else {
+        if (!cublas_.gemm_bf16(seq_m, F, D, d_xmod_, w_gate, d_mlp_gate_, 1.0f, 0.0f, nullptr, stream, err_out) ||
+            !cublas_.gemm_bf16(seq_m, F, D, d_xmod_, w_proj, d_mlp_up_, 1.0f, 0.0f, nullptr, stream, err_out)) {
+            return false;
+        }
+        if (blk_lora) {
+            if (!apply_lora_branches(blk_lora->mlp_gate, d_xmod_, d_mlp_gate_, seq_m, stream, err_out) ||
+                !apply_lora_branches(blk_lora->mlp_proj, d_xmod_, d_mlp_up_, seq_m, stream, err_out)) {
+                return false;
+            }
+        }
+        const size_t mlp_n = static_cast<size_t>(seq_m) * F;
+        q21_swiglu_inplace_bf16_kernel<<<static_cast<int>((mlp_n + 255ULL) / 256ULL), 256, 0, stream>>>(
+            d_mlp_gate_, d_mlp_up_, mlp_n);
     }
-    const size_t mlp_n = static_cast<size_t>(seq_m) * F;
-    q21_swiglu_inplace_bf16_kernel<<<static_cast<int>((mlp_n + 255ULL) / 256ULL), 256, 0, stream>>>(
-        d_mlp_gate_, d_mlp_up_, mlp_n);
 
-    if (!cublas_.gemm_bf16(seq_m, D, F, d_mlp_gate_, w_mlpout, d_xmod_, 1.0f, 0.0f, nullptr, stream, err_out)) {
+    if (!cublas_.gemm_bf16(seq_m, D, F, mlp_act, w_mlpout, d_xmod_, 1.0f, 0.0f, nullptr, stream, err_out)) {
         return false;
     }
-    if (blk_lora && !apply_lora_branches(blk_lora->mlp_out, d_mlp_gate_, d_xmod_, seq_m, stream, err_out)) {
+    if (blk_lora && !apply_lora_branches(blk_lora->mlp_out, mlp_act, d_xmod_, seq_m, stream, err_out)) {
         return false;
     }
     q21_residual_tanh_gate_bf16_kernel<<<res_blocks_grid, 256, 0, stream>>>(

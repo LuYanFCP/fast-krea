@@ -65,6 +65,25 @@ void flash_attn_fp8_bf16(
     float scale = 0.0f,
     cudaStream_t stream = nullptr);
 
+// Rectangular Blackwell sm_120 FP8 E4M3 FlashAttention-2 where Q has length `seq_len_q`
+// and K/V have length `seq_len_kv` (used by Qwen-Image-2.1 non-causal prefill & KV-cached decode).
+// Falls back to flash_attn_rect_bf16 when causal=true with non-zero offset.
+void flash_attn_rect_fp8_bf16(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    __nv_bfloat16* out,
+    int batch_size,
+    int seq_len_q,
+    int seq_len_kv,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    bool causal = false,
+    float scale = 0.0f,
+    cudaStream_t stream = nullptr,
+    int causal_q_offset = 0);
+
 // Naive FP32 reference SDPA (for unit-testing FlashAttention accuracy).
 void naive_sdpa_ref_bf16(
     const __nv_bfloat16* q,
