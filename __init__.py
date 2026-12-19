@@ -21,4 +21,6 @@ except ImportError:  # pragma: no cover - ComfyUI loads the folder as a top-leve
     NODE_CLASS_MAPPINGS = _module.NODE_CLASS_MAPPINGS
     NODE_DISPLAY_NAME_MAPPINGS = _module.NODE_DISPLAY_NAME_MAPPINGS
 
-__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
+WEB_DIRECTORY = "./web"
+
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
