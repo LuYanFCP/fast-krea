@@ -269,6 +269,12 @@ public:
     LoraMode lora_mode() const noexcept { return lora_mode_; }
     size_t lora_branch_bytes() const noexcept { return lora_branch_bytes_; }
 
+    using StepProgressFn = void (*)(int step, int total, void* user);
+    void set_step_progress_callback(StepProgressFn fn, void* user = nullptr) noexcept {
+        step_progress_fn_ = fn;
+        step_progress_user_ = user;
+    }
+
     // Backward-compatible wrapper calling load_weights(safetensors_path, budget, -1, load_ms_out, err_out).
     bool load_nvfp4_weights(
         const std::string& safetensors_path,
@@ -624,6 +630,8 @@ private:
     int lora_scratch_rank_ = 0;
     float lora_runtime_scale_ = 1.0f;
     std::vector<BlockLoraPtrs> block_lora_ptrs_;
+    StepProgressFn step_progress_fn_ = nullptr;
+    void* step_progress_user_ = nullptr;
 };
 
 } // namespace fk

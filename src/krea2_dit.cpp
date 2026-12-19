@@ -3084,6 +3084,10 @@ bool Krea2DitEngine::sample(
                 break;
             }
         }
+        if (step_progress_fn_) {
+            cudaStreamSynchronize(stream);
+            step_progress_fn_(s - start_step + 1, run_steps, step_progress_user_);
+        }
     }
 
     if (ok) {

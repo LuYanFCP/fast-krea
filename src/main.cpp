@@ -1730,6 +1730,14 @@ int main(int argc, char** argv) {
             scfg.lora_scale = req.lora_scale;
             scfg.denoise = has_init_img ? req_denoise : 1.0f;
             dit.set_lora_scale(req.lora_scale);
+            if (opt.serve) {
+                dit.set_step_progress_callback([](int step, int total, void*) {
+                    emit_protocol("{\"event\":\"progress\",\"step\":" + std::to_string(step) +
+                                  ",\"total\":" + std::to_string(total) + "}");
+                }, nullptr);
+            } else {
+                dit.set_step_progress_callback(nullptr, nullptr);
+            }
 
             auto t_dit0 = Clock::now();
             if (!dit.sample(
