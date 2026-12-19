@@ -2462,6 +2462,40 @@ void cfg_euler_step_f32(
         latent_f32, v_cond_f32, v_uncond_f32, numel, guidance_scale, d_dt);
 }
 
+__global__ void inpaint_blend_latent_f32_kernel(
+    float* __restrict__ latent_f32,
+    const float* __restrict__ z0_f32,
+    const float* __restrict__ noise_f32,
+    const float* __restrict__ mask_hw_f32,
+    size_t hw,
+    size_t total,
+    float sigma_next) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const float m = mask_hw_f32[idx % hw];
+    const float keep = (1.0f - sigma_next) * z0_f32[idx] + sigma_next * noise_f32[idx];
+    latent_f32[idx] = m * latent_f32[idx] + (1.0f - m) * keep;
+}
+
+void inpaint_blend_latent_f32(
+    float* latent_f32,
+    const float* z0_f32,
+    const float* noise_f32,
+    const float* mask_hw_f32,
+    int C,
+    int H,
+    int W,
+    float sigma_next,
+    cudaStream_t stream) {
+    const size_t hw = static_cast<size_t>(H) * static_cast<size_t>(W);
+    const size_t total = static_cast<size_t>(C) * hw;
+    if (total == 0 || hw == 0) return;
+    constexpr int threads = 256;
+    const int grid = static_cast<int>((total + threads - 1) / threads);
+    inpaint_blend_latent_f32_kernel<<<grid, threads, 0, stream>>>(
+        latent_f32, z0_f32, noise_f32, mask_hw_f32, hw, total, sigma_next);
+}
+
 // ---------------------------------------------------------------------------
 // LoRA Weight-Space Merge Helpers (DType Conversion, Transpose, Global Amax)
 // ---------------------------------------------------------------------------

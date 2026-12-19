@@ -243,6 +243,8 @@ struct GenRequest {
     float lora_scale = 1.0f; // runtime multiplier for --lora-mode side
     std::string init_image_path;
     float denoise = 1.0f;
+    std::string mask_path;
+    int mask_blur = 1;
 };
 
 struct GenResult {
@@ -580,7 +582,8 @@ bool load_qwen21_latent_mask(
     int height,
     int blur_radius,
     std::vector<float>& mask_hw_out,
-    std::string* err_out) {
+    std::string* err_out,
+    int stride = 16) {
     int mw = 0, mh = 0;
     std::vector<uint8_t> raw_rgba;
     if (!fk::load_image_rgba(path, mw, mh, raw_rgba, err_out)) {
@@ -595,23 +598,24 @@ bool load_qwen21_latent_mask(
         rgba = std::move(raw_rgba);
     }
 
-    const int h_lat = height / 16;
-    const int w_lat = width / 16;
+    const int h_lat = height / stride;
+    const int w_lat = width / stride;
+    const double area = static_cast<double>(stride) * static_cast<double>(stride);
     mask_hw_out.assign(static_cast<size_t>(h_lat) * static_cast<size_t>(w_lat), 0.0f);
     for (int ly = 0; ly < h_lat; ++ly) {
         for (int lx = 0; lx < w_lat; ++lx) {
             double sum = 0.0;
-            for (int dy = 0; dy < 16; ++dy) {
-                const int py = ly * 16 + dy;
-                for (int dx = 0; dx < 16; ++dx) {
-                    const int px = lx * 16 + dx;
+            for (int dy = 0; dy < stride; ++dy) {
+                const int py = ly * stride + dy;
+                for (int dx = 0; dx < stride; ++dx) {
+                    const int px = lx * stride + dx;
                     const size_t idx = (static_cast<size_t>(py) * static_cast<size_t>(width) + static_cast<size_t>(px)) * 4ULL;
                     const double lum = (0.299 * rgba[idx] + 0.587 * rgba[idx + 1] + 0.114 * rgba[idx + 2]) / 255.0;
                     sum += lum;
                 }
             }
             mask_hw_out[static_cast<size_t>(ly) * static_cast<size_t>(w_lat) + static_cast<size_t>(lx)] =
-                static_cast<float>(std::clamp(sum / 256.0, 0.0, 1.0));
+                static_cast<float>(std::clamp(sum / area, 0.0, 1.0));
         }
     }
 
@@ -1698,12 +1702,16 @@ int main(int argc, char** argv) {
         generate_gaussian_latent(h_latent, 16, H_lat, W_lat, req.seed);
 
         const bool has_init_img = !req.init_image_path.empty();
+        const bool has_mask = has_init_img && !req.mask_path.empty();
         const float req_denoise = std::clamp(req.denoise, 0.0f, 1.0f);
         double dit_ms = 0.0;
         double enc_ms = 0.0;
         fk::SampleTimings dit_timings{};
+        std::vector<float> h_inpaint_z0;
+        std::vector<float> h_inpaint_noise;
+        std::vector<float> h_inpaint_mask_hw;
 
-        if (has_init_img && req_denoise < 0.9999f) {
+        if (has_init_img && (req_denoise < 0.9999f || has_mask)) {
             std::vector<uint8_t> init_rgba;
             int iw = 0, ih = 0;
             if (!fk::load_image_rgba(req.init_image_path, iw, ih, init_rgba, &err)) {
@@ -1741,9 +1749,25 @@ int main(int argc, char** argv) {
                 cudaFree(d_ctx);
                 return fail("VAE encode failed: " + (err.empty() ? "latent size mismatch" : err));
             }
-            std::printf("[Img2Img] VAE encode %dx%d -> [16,%d,%d] in %.1f ms (denoise=%.3f)\n",
-                        req.width, req.height, H_lat, W_lat, enc_ms, req_denoise);
+            std::printf("[Img2Img] VAE encode %dx%d -> [16,%d,%d] in %.1f ms (denoise=%.3f, mask=%s)\n",
+                        req.width, req.height, H_lat, W_lat, enc_ms, req_denoise, has_mask ? "yes" : "no");
             std::fflush(stdout);
+
+            if (has_mask) {
+                if (!load_qwen21_latent_mask(req.mask_path, req.width, req.height, req.mask_blur,
+                                             h_inpaint_mask_hw, &err, /*stride=*/8)) {
+                    if (free_uncond_after && d_uncond_ctx) cudaFree(d_uncond_ctx);
+                    cudaFree(d_ctx);
+                    return fail("Failed to load --mask: " + err);
+                }
+                float sum_m = 0.0f;
+                for (float m : h_inpaint_mask_hw) sum_m += m;
+                std::printf("[Inpaint] Loaded mask %s (blur=%d, active=%.1f%%)\n",
+                            req.mask_path.c_str(), req.mask_blur,
+                            100.0f * (sum_m / static_cast<float>(std::max<size_t>(1, h_inpaint_mask_hw.size()))));
+                h_inpaint_z0 = z_init;
+                h_inpaint_noise = h_latent;
+            }
 
             if (req_denoise <= 0.0001f) {
                 h_latent.swap(z_init);
@@ -1753,7 +1777,7 @@ int main(int argc, char** argv) {
                 }
                 cudaFree(d_ctx);
                 d_ctx = nullptr;
-            } else {
+            } else if (req_denoise < 0.9999f) {
                 const int L_img = (H_lat / 2) * (W_lat / 2);
                 float eff_mu = 1.15f;
                 if (req.mu >= 0.0f) eff_mu = req.mu;
@@ -1775,12 +1799,36 @@ int main(int argc, char** argv) {
 
         if (!(has_init_img && req_denoise <= 0.0001f)) {
             float* d_latent = nullptr;
+            float* d_inpaint_z0 = nullptr;
+            float* d_inpaint_noise = nullptr;
+            float* d_inpaint_mask = nullptr;
+            auto free_inpaint_bufs = [&]() {
+                if (d_inpaint_z0) { cudaFree(d_inpaint_z0); d_inpaint_z0 = nullptr; }
+                if (d_inpaint_noise) { cudaFree(d_inpaint_noise); d_inpaint_noise = nullptr; }
+                if (d_inpaint_mask) { cudaFree(d_inpaint_mask); d_inpaint_mask = nullptr; }
+            };
             if (cudaMalloc(&d_latent, latent_numel * sizeof(float)) != cudaSuccess) {
                 if (free_uncond_after && d_uncond_ctx) cudaFree(d_uncond_ctx);
                 cudaFree(d_ctx);
                 return fail("cudaMalloc failed for latent");
             }
             cudaMemcpyAsync(d_latent, h_latent.data(), latent_numel * sizeof(float), cudaMemcpyHostToDevice, stream);
+
+            if (has_mask && !h_inpaint_z0.empty() && !h_inpaint_mask_hw.empty()) {
+                const size_t mask_bytes = h_inpaint_mask_hw.size() * sizeof(float);
+                if (cudaMalloc(&d_inpaint_z0, latent_numel * sizeof(float)) != cudaSuccess ||
+                    cudaMalloc(&d_inpaint_noise, latent_numel * sizeof(float)) != cudaSuccess ||
+                    cudaMalloc(&d_inpaint_mask, mask_bytes) != cudaSuccess) {
+                    free_inpaint_bufs();
+                    cudaFree(d_latent);
+                    if (free_uncond_after && d_uncond_ctx) cudaFree(d_uncond_ctx);
+                    cudaFree(d_ctx);
+                    return fail("cudaMalloc failed for inpaint buffers");
+                }
+                cudaMemcpyAsync(d_inpaint_z0, h_inpaint_z0.data(), latent_numel * sizeof(float), cudaMemcpyHostToDevice, stream);
+                cudaMemcpyAsync(d_inpaint_noise, h_inpaint_noise.data(), latent_numel * sizeof(float), cudaMemcpyHostToDevice, stream);
+                cudaMemcpyAsync(d_inpaint_mask, h_inpaint_mask_hw.data(), mask_bytes, cudaMemcpyHostToDevice, stream);
+            }
 
             fk::SampleConfig scfg{};
             scfg.num_steps = req.steps;
@@ -1791,6 +1839,9 @@ int main(int argc, char** argv) {
             scfg.mu = req.mu;
             scfg.lora_scale = req.lora_scale;
             scfg.denoise = has_init_img ? req_denoise : 1.0f;
+            scfg.d_inpaint_z0 = d_inpaint_z0;
+            scfg.d_inpaint_noise = d_inpaint_noise;
+            scfg.d_inpaint_mask = d_inpaint_mask;
             dit.set_lora_scale(req.lora_scale);
             if (opt.serve) {
                 dit.set_step_progress_callback([](int step, int total, void*) {
@@ -1814,6 +1865,7 @@ int main(int argc, char** argv) {
                     &dit_timings,
                     stream,
                     &err)) {
+                free_inpaint_bufs();
                 cudaFree(d_latent);
                 if (free_uncond_after && d_uncond_ctx) cudaFree(d_uncond_ctx);
                 cudaFree(d_ctx);
@@ -1821,6 +1873,7 @@ int main(int argc, char** argv) {
             }
             cudaStreamSynchronize(stream);
             dit_ms = elapsed_ms(t_dit0, Clock::now());
+            free_inpaint_bufs();
 
             if (free_uncond_after && d_uncond_ctx) {
                 cudaFree(d_uncond_ctx);
@@ -1966,6 +2019,8 @@ int main(int argc, char** argv) {
         req.lora_scale = 1.0f;
         req.init_image_path = opt.init_image_path;
         req.denoise = opt.denoise;
+        req.mask_path = opt.mask_path;
+        req.mask_blur = opt.mask_blur;
         return req;
     };
 
@@ -2061,6 +2116,8 @@ int main(int argc, char** argv) {
                 if (req_json.get_double("lora_scale", dv)) req.lora_scale = static_cast<float>(dv);
                 if (req_json.get_double("denoise", dv)) req.denoise = std::clamp(static_cast<float>(dv), 0.0f, 1.0f);
                 req_json.get_string("init_image", req.init_image_path);
+                req_json.get_string("mask", req.mask_path);
+                if (req_json.get_int("mask_blur", iv)) req.mask_blur = std::max(0, static_cast<int>(iv));
                 if (req_json.get_double("cfg", dv)) req.cfg_scale = static_cast<float>(dv);
                 if (req_json.get_double("mu", dv)) req.mu = static_cast<float>(dv);
                 if (req_json.get_bool("fp8_attn", bv)) req.use_fp8_attn = bv;

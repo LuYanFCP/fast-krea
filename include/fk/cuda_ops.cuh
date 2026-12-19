@@ -470,6 +470,19 @@ void cfg_euler_step_f32(
     const float* d_dt,
     cudaStream_t stream = nullptr);
 
+// Latent mask inpainting blend (NCHW [C, H, W] FP32, spatial mask [H, W] in [0, 1], 1=regenerate, 0=keep):
+// latent[c, y, x] = m * latent[c, y, x] + (1 - m) * ((1 - sigma_next) * z0[c, y, x] + sigma_next * noise[c, y, x])
+void inpaint_blend_latent_f32(
+    float* latent_f32,
+    const float* z0_f32,
+    const float* noise_f32,
+    const float* mask_hw_f32,
+    int C,
+    int H,
+    int W,
+    float sigma_next,
+    cudaStream_t stream = nullptr);
+
 // ---------------------------------------------------------------------------
 // LoRA Weight-Space Merge Helpers (DType Conversion, Transpose, Global Amax)
 // ---------------------------------------------------------------------------

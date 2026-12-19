@@ -469,6 +469,8 @@ class FastKreaSampler:
                 "negative_prompt": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": True}),
                 "init_image": ("IMAGE",),
                 "denoise": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "mask": ("MASK",),
+                "mask_blur": ("INT", {"default": 1, "min": 0, "max": 8, "step": 1}),
                 "lora_scale": ("FLOAT", {"default": 1.0, "min": -2.0, "max": 2.0, "step": 0.05}),
                 "free_comfy_vram": ("BOOLEAN", {"default": True}),
                 "unload_after": ("BOOLEAN", {"default": False}),
@@ -482,7 +484,8 @@ class FastKreaSampler:
 
     def generate(self, engine, prompt, width, height, steps, seed, cfg, mu, fp4_mode,
                  attention, cuda_graph, tiled_vae, negative_prompt="", init_image=None,
-                 denoise=1.0, lora_scale=1.0, free_comfy_vram=True, unload_after=False):
+                 denoise=1.0, mask=None, mask_blur=1, lora_scale=1.0,
+                 free_comfy_vram=True, unload_after=False):
         engine = engine_from_input(engine)
         if not str(prompt).strip():
             raise FastKreaError("prompt is empty")
@@ -497,10 +500,14 @@ class FastKreaSampler:
         out_path = str(out_dir / filename)
 
         init_path = ""
+        mask_path = ""
         try:
             if init_image is not None:
                 init_path = str(out_dir / f"fast_krea_init_{run_tag}.png")
                 save_image_tensor(init_image, init_path)
+            if mask is not None and init_path:
+                mask_path = str(out_dir / f"fast_krea_mask_{run_tag}.png")
+                save_mask_tensor(mask, mask_path)
 
             request = {
                 "prompt": str(prompt),
@@ -518,9 +525,12 @@ class FastKreaSampler:
                 "tiled_vae": {"auto": -1, "on": 1, "off": 0}[tiled_vae],
                 "lora_scale": float(lora_scale),
                 "denoise": float(denoise),
+                "mask_blur": int(mask_blur),
             }
             if init_path:
                 request["init_image"] = init_path
+            if mask_path:
+                request["mask"] = mask_path
 
             t0 = time.time()
             reply = ENGINE.generate(
@@ -531,11 +541,12 @@ class FastKreaSampler:
             )
             elapsed = time.time() - t0
         finally:
-            if init_path:
-                try:
-                    os.remove(init_path)
-                except OSError:
-                    pass
+            for p in (init_path, mask_path):
+                if p:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
         timings = reply.get("timings_ms", {})
         res_status = format_residency_status(ENGINE.ready_info(), reply)
         status_line = (

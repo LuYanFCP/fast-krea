@@ -344,6 +344,9 @@ def run_oneshot(exe: Path, launch: LaunchConfig, request: Dict[str, Any],
     if request.get("init_image"):
         argv += ["--init-image", str(request["init_image"])]
         argv += ["--denoise", str(float(request.get("denoise", 1.0)))]
+    if request.get("mask"):
+        argv += ["--mask", str(request["mask"])]
+        argv += ["--mask-blur", str(int(request.get("mask_blur", 1)))]
     if request.get("fp8_attn"):
         argv.append("--fp8-attn")
     if request.get("cuda_graph") is False:

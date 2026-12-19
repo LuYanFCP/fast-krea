@@ -185,6 +185,10 @@ struct SampleConfig {
     float mu = -1.0f;            // < 0 = auto (1.15 for steps <= 12, dynamic mu for steps > 12)
     float lora_scale = 1.0f;     // runtime multiplier for LoraMode::Side branches (per-request strength)
     float denoise = 1.0f;        // Img2Img denoise strength in [0, 1]; < 1 truncates the FlowMatch schedule
+    // Optional latent mask inpainting buffers (device pointers, [16, H_lat, W_lat] and [H_lat, W_lat] FP32)
+    const float* d_inpaint_z0 = nullptr;
+    const float* d_inpaint_noise = nullptr;
+    const float* d_inpaint_mask = nullptr;
 };
 
 struct SampleTimings {

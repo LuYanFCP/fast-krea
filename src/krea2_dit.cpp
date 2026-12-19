@@ -3084,6 +3084,11 @@ bool Krea2DitEngine::sample(
                 break;
             }
         }
+        if (cfg.d_inpaint_z0 && cfg.d_inpaint_noise && cfg.d_inpaint_mask) {
+            inpaint_blend_latent_f32(
+                d_latent_f32, cfg.d_inpaint_z0, cfg.d_inpaint_noise, cfg.d_inpaint_mask,
+                config_.vae_latent_channels, H_lat, W_lat, sigmas[s + 1], stream);
+        }
         if (step_progress_fn_) {
             cudaStreamSynchronize(stream);
             step_progress_fn_(s - start_step + 1, run_steps, step_progress_user_);
