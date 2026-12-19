@@ -1,0 +1,136 @@
+{
+  "last_node_id": 5,
+  "last_link_id": 4,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadImage",
+      "pos": [60, 80],
+      "size": [340, 380],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "outputs": [
+        { "name": "IMAGE", "type": "IMAGE", "links": [1], "slot_index": 0 },
+        { "name": "MASK", "type": "MASK", "links": [2], "slot_index": 1 }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "FastKreaModelLoader",
+      "pos": [60, 510],
+      "size": [360, 310],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        { "name": "loras", "type": "FK_LORAS", "link": null }
+      ],
+      "outputs": [
+        { "name": "engine", "type": "FK_ENGINE", "links": [3], "slot_index": 0 }
+      ],
+      "properties": {
+        "Node name for S&R": "FastKreaModelLoader"
+      },
+      "widgets_values": [
+        "",
+        "auto",
+        "auto",
+        "text_encoders/qwen3vl_tokenizer",
+        "auto",
+        "auto",
+        "side",
+        -1,
+        true,
+        ""
+      ]
+    },
+    {
+      "id": 3,
+      "type": "FastKreaSampler",
+      "pos": [480, 80],
+      "size": [440, 660],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        { "name": "engine", "type": "FK_ENGINE", "link": 3 },
+        { "name": "init_image", "type": "IMAGE", "link": 1 },
+        { "name": "mask", "type": "MASK", "link": 2 }
+      ],
+      "outputs": [
+        { "name": "image", "type": "IMAGE", "links": [4], "slot_index": 0 }
+      ],
+      "properties": {
+        "Node name for S&R": "FastKreaSampler"
+      },
+      "widgets_values": [
+        "a (bright blue glowing crystal sphere:1.3) resting on the wooden table, soft studio lighting, photorealistic",
+        1024,
+        1024,
+        8,
+        42,
+        "randomize",
+        0.0,
+        -1.0,
+        "all",
+        "fp8",
+        true,
+        "auto",
+        "",
+        1.0,
+        1,
+        1,
+        1.0,
+        true,
+        false
+      ]
+    },
+    {
+      "id": 4,
+      "type": "SaveImage",
+      "pos": [990, 80],
+      "size": [380, 420],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        { "name": "images", "type": "IMAGE", "link": 4 }
+      ],
+      "properties": {},
+      "widgets_values": [
+        "fast_krea2_inpaint"
+      ]
+    },
+    {
+      "id": 5,
+      "type": "Note",
+      "pos": [990, 540],
+      "size": [380, 200],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "properties": {},
+      "widgets_values": [
+        "Krea-2 Img2Img & Latent Mask Inpainting (LUY-10 / LUY-15):\n1. Full Img2Img: disconnect `mask` and set `denoise` to 0.35~0.75 (0.0 = pure VAE roundtrip).\n2. Local Inpainting: right-click LoadImage -> Open in MaskEditor, paint area to regenerate (white), keep `denoise` = 0.8~1.0 and `mask_blur` = 1..2.\n3. Prompt weights `(phrase:1.3)` / `[phrase]` work natively (LUY-11)."
+      ]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 3, 1, "IMAGE"],
+    [2, 1, 1, 3, 2, "MASK"],
+    [3, 2, 0, 3, 0, "FK_ENGINE"],
+    [4, 3, 0, 4, 0, "IMAGE"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}
