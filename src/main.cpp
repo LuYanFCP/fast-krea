@@ -1025,6 +1025,10 @@ int main(int argc, char** argv) {
 
         const bool need_te_run = (!pos_hit) || (need_te_neg && !neg_hit);
         if (need_te_run) {
+            if (use_staged && dit.is_loaded()) {
+                dit.unload();
+                budget.refresh();
+            }
             if (use_staged && !te.is_loaded()) {
                 const int max_te_len = std::max({L_in, L_neg_in, 64});
                 if (!te.load(opt.te_path, max_te_len, &err)) {
@@ -1081,9 +1085,21 @@ int main(int argc, char** argv) {
 
         // Stage 2: Krea-2 DiT TextFusion (cached once) + FlowMatch Euler Sampling
         if (use_staged && !dit.is_loaded()) {
+            // Reserve headroom for tiled QwenImageVaeDecoder so DiT stays resident across VAE
+            // and subsequent cache-hit requests skip the 5-14 s DiT reload.
+            constexpr size_t kStagedVaeReserve = 1024ULL * 1024ULL * 1024ULL;
+            bool vae_reserved = false;
+            if (opt.max_resident_blocks < 0) {
+                vae_reserved = budget.try_reserve(kStagedVaeReserve);
+            }
             double dit_load_ms = 0.0;
-            if (!dit.load_weights(opt.dit_path, &budget, opt.max_resident_blocks, &dit_load_ms, &err,
-                                  opt.loras, opt.lora_mode, req.height / 8, req.width / 8, std::max(L_out, 256))) {
+            const bool load_ok = dit.load_weights(
+                opt.dit_path, &budget, opt.max_resident_blocks, &dit_load_ms, &err,
+                opt.loras, opt.lora_mode, req.height / 8, req.width / 8, std::max(L_out, 256));
+            if (vae_reserved) {
+                budget.release(kStagedVaeReserve);
+            }
+            if (!load_ok) {
                 cudaFree(d_hiddens);
                 return fail("DiT load failed: " + err);
             }
@@ -1208,27 +1224,58 @@ int main(int argc, char** argv) {
         double mean = sum / static_cast<double>(latent_numel);
         double stdv = std::sqrt(std::max(0.0, sum2 / static_cast<double>(latent_numel) - mean * mean));
 
-        if (use_staged) {
-            dit.unload();
-            budget.refresh();
-        }
-
         // Stage 3: Qwen-Image Tiled/Untiled VAE Decode + PNG
-        if (use_staged && !vae.is_loaded()) {
-            if (!vae.load(opt.vae_path, &err)) {
-                return fail("VAE load failed: " + err);
-            }
-        }
-
+        // In Staged mode, try keeping DiT resident across requests (saves 5-10 s reload when PromptCache hits).
+        // Only unload DiT if VRAM headroom is too tight for tiled VAE or if VAE load/decode fails.
+        bool vae_ok = false;
         fk::QwenVaeDecodeConfig vae_cfg{};
         vae_cfg.enable_tiling = use_tiled_vae;
         vae_cfg.tile_size = opt.vae_tile_size;
         vae_cfg.tile_overlap = opt.vae_tile_overlap;
         vae_cfg.apply_denorm = true;
-
         fk::QwenVaeDecodeStats vae_stats{};
         auto t_vae0 = Clock::now();
-        if (!vae.decode_to_png(h_latent.data(), H_lat, W_lat, req.out_png, vae_cfg, &vae_stats, &err)) {
+
+        auto try_run_vae = [&](std::string* vae_err) -> bool {
+            if (use_staged && !vae.is_loaded()) {
+                if (!vae.load(opt.vae_path, vae_err)) return false;
+            }
+            return vae.decode_to_png(h_latent.data(), H_lat, W_lat, req.out_png, vae_cfg, &vae_stats, vae_err);
+        };
+
+        bool unloaded_dit_for_vae = false;
+        if (use_staged && dit.is_loaded()) {
+            size_t free_b = 0, total_b = 0;
+            const size_t min_vae_headroom = 384ULL * 1024ULL * 1024ULL; // 384 MiB floor; OOM fallback handles tight cases
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                const double free_mib = static_cast<double>(free_b) / (1024.0 * 1024.0);
+                if (free_b < min_vae_headroom) {
+                    std::printf("  [Staged] Free VRAM before VAE is %.0f MiB (<384 MiB); unloading DiT\n", free_mib);
+                    dit.unload();
+                    budget.refresh();
+                    unloaded_dit_for_vae = true;
+                } else {
+                    std::printf("  [Staged] Trying VAE with DiT resident (%.0f MiB free VRAM)...\n", free_mib);
+                }
+            }
+        }
+
+        if (try_run_vae(&err)) {
+            vae_ok = true;
+            if (use_staged && dit.is_loaded()) {
+                std::printf("  [Staged] Kept DiT resident across VAE (next cache-hit request skips DiT reload)\n");
+            }
+        } else if (use_staged && !unloaded_dit_for_vae && dit.is_loaded()) {
+            std::printf("  [Staged] VAE tight with DiT resident (%s); unloading DiT and retrying VAE...\n", err.c_str());
+            cudaGetLastError();
+            vae.unload();
+            dit.unload();
+            budget.refresh();
+            err.clear();
+            t_vae0 = Clock::now();
+            vae_ok = try_run_vae(&err);
+        }
+        if (!vae_ok) {
             return fail("VAE decode/PNG failed: " + err);
         }
         double vae_png_ms = elapsed_ms(t_vae0, Clock::now());

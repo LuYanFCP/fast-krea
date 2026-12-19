@@ -3,14 +3,19 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #ifdef _WIN32
@@ -194,6 +199,103 @@ void build_rope_pos_ids_host(int L_txt, int H_p, int W_p, int L_pad, std::vector
             h_pos[tok * 3ULL + 2ULL] = px;
         }
     }
+}
+
+// Persistent 4-thread (caller + 3 helpers) striped memcpy pool for saturating DDR5/PCIe host fill
+// bandwidth in PinnedRingStreamer without per-block thread spawn overhead.
+class ParallelMemcpyPool {
+public:
+    static constexpr int kTotalThreads = 4;
+    static constexpr int kHelpers = kTotalThreads - 1;
+    static constexpr size_t kMinParallelBytes = 16ULL * 1024ULL * 1024ULL;
+
+    ParallelMemcpyPool() {
+        for (int i = 0; i < kHelpers; ++i) {
+            helpers_[i] = std::thread(&ParallelMemcpyPool::worker, this, i + 1);
+        }
+    }
+
+    ~ParallelMemcpyPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+        for (auto& t : helpers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void copy(uint8_t* dst, const uint8_t* src, size_t nbytes) noexcept {
+        if (nbytes < kMinParallelBytes) {
+            std::memcpy(dst, src, nbytes);
+            return;
+        }
+        std::lock_guard<std::mutex> call_lk(call_mu_);
+        dst_ = dst;
+        src_ = src;
+        nbytes_ = nbytes;
+        remaining_.store(kHelpers, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++gen_;
+        }
+        cv_work_.notify_all();
+
+        // Thread 0 (caller) copies chunk 0 immediately
+        copy_chunk(0);
+
+        // Wait for the 3 helper threads to finish
+        std::unique_lock<std::mutex> lk(done_mu_);
+        cv_done_.wait(lk, [&]() { return remaining_.load(std::memory_order_acquire) == 0; });
+    }
+
+private:
+    void copy_chunk(int tid) const noexcept {
+        constexpr size_t kAlign = 4096ULL;
+        const size_t total = nbytes_;
+        const size_t chunk = ((total + kTotalThreads - 1) / kTotalThreads + kAlign - 1) & ~(kAlign - 1);
+        const size_t beg = static_cast<size_t>(tid) * chunk;
+        if (beg >= total) return;
+        const size_t len = std::min(chunk, total - beg);
+        std::memcpy(dst_ + beg, src_ + beg, len);
+    }
+
+    void worker(int tid) noexcept {
+        uint64_t seen_gen = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen_gen; });
+                if (stop_) return;
+                seen_gen = gen_;
+            }
+            copy_chunk(tid);
+            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lk(done_mu_);
+                cv_done_.notify_one();
+            }
+        }
+    }
+
+    std::mutex call_mu_;
+    std::mutex mu_;
+    std::mutex done_mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::atomic<int> remaining_{0};
+    uint64_t gen_ = 0;
+    bool stop_ = false;
+    uint8_t* dst_ = nullptr;
+    const uint8_t* src_ = nullptr;
+    size_t nbytes_ = 0;
+    std::array<std::thread, kHelpers> helpers_;
+};
+
+void parallel_memcpy_host(uint8_t* dst, const uint8_t* src, size_t nbytes) noexcept {
+    static ParallelMemcpyPool pool;
+    pool.copy(dst, src, nbytes);
 }
 
 } // namespace
@@ -2032,7 +2134,7 @@ void Krea2DitEngine::pack_block_from_mmap(int blk_idx, uint8_t* h_blob) const no
     const auto pack_lo = [&](const LinearWeightDesc& d, const LinearBlobOffsets& lo, float w_sc) {
         const TensorInfo* tw = stream_sf_.find(d.weight_name);
         if (!use_direct || !read_tensor_unbuffered(*tw, h_blob + lo.weight_off, lo.weight_bytes)) {
-            std::memcpy(h_blob + lo.weight_off, stream_sf_.data_ptr(*tw), lo.weight_bytes);
+            parallel_memcpy_host(h_blob + lo.weight_off, stream_sf_.data_ptr(*tw), lo.weight_bytes);
         }
         if (d.format == QuantFormat::NVFP4) {
             const TensorInfo* ts = stream_sf_.find(d.scale_name);
