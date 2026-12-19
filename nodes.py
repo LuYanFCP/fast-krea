@@ -7,12 +7,14 @@ engine keeps the models resident in VRAM and answers JSON-lines requests, so a
 
 from __future__ import annotations
 
+import json
 import os
+import struct
 import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:  # package-relative import (ComfyUI loads custom_nodes/<name>/__init__.py)
     from .fk_engine import ENGINE, FastKreaError, LaunchConfig, log
@@ -201,6 +203,106 @@ def engine_from_input(engine: Any) -> Dict[str, Any]:
     return engine
 
 
+def inspect_lora_safetensors(path: str) -> Dict[str, Any]:
+    """Read only the JSON header of a LoRA .safetensors file to detect arch, rank, and tensor count."""
+    info: Dict[str, Any] = {
+        "arch": "unknown",
+        "tensors": 0,
+        "rank": None,
+        "dtypes": [],
+        "size_mib": 0.0,
+        "warning": "",
+    }
+    try:
+        p = Path(path)
+        if not p.is_file():
+            info["warning"] = "file not found"
+            return info
+        info["size_mib"] = p.stat().st_size / (1024.0 * 1024.0)
+        with p.open("rb") as f:
+            hdr_len_bytes = f.read(8)
+            if len(hdr_len_bytes) != 8:
+                info["warning"] = "invalid safetensors header"
+                return info
+            hdr_len = struct.unpack("<Q", hdr_len_bytes)[0]
+            if hdr_len == 0 or hdr_len > 64 * 1024 * 1024:
+                info["warning"] = f"unexpected header length ({hdr_len})"
+                return info
+            header = json.loads(f.read(hdr_len).decode("utf-8", errors="replace"))
+    except Exception as exc:
+        info["warning"] = f"header read failed: {exc}"
+        return info
+
+    keys = [k for k in header.keys() if k != "__metadata__"]
+    info["tensors"] = len(keys)
+    if not keys:
+        info["warning"] = "no tensors in safetensors"
+        return info
+
+    dtypes = sorted({str(header[k].get("dtype", "")) for k in keys if isinstance(header[k], dict) and header[k].get("dtype")})
+    info["dtypes"] = dtypes
+
+    has_qwen21 = any(
+        ("img_mod" in k or "txt_mod" in k or "img_mlp" in k or "txt_mlp" in k
+         or "add_q_proj" in k or "add_k_proj" in k or "add_v_proj" in k or "to_add_out" in k)
+        for k in keys
+    )
+    has_krea2 = any(
+        ("text_fusion." in k or "final_layer.linear" in k)
+        or ("blocks." in k and ("attn.wq" in k or "attn.wk" in k or "attn.wv" in k or "attn.wo" in k or "attn.gate" in k or "mlp.gate" in k))
+        or ("double_blocks." in k or "single_blocks." in k)
+        for k in keys
+    )
+    if has_qwen21 and not has_krea2:
+        info["arch"] = "Qwen-Image-2.1"
+    elif has_krea2 and not has_qwen21:
+        info["arch"] = "Krea-2"
+    elif has_qwen21 and has_krea2:
+        info["arch"] = "hybrid/both"
+    else:
+        info["arch"] = "unknown"
+        info["warning"] = "unrecognized LoRA key layout (may have unmatched layers)"
+
+    ranks: set[int] = set()
+    for k in keys:
+        if any(tag in k for tag in ("lora_down", "lora_A", ".lora_a")):
+            meta = header.get(k)
+            if isinstance(meta, dict):
+                shape = meta.get("shape")
+                if isinstance(shape, list) and len(shape) == 2:
+                    ranks.add(int(min(shape[0], shape[1])))
+    if ranks:
+        info["rank"] = sorted(ranks)[0] if len(ranks) == 1 else sorted(ranks)
+    return info
+
+
+def format_lora_summary(name: str, strength: float, meta: Dict[str, Any]) -> str:
+    rank_str = f"r={meta['rank']}" if meta.get("rank") is not None else "r=?"
+    dtype_str = "/".join(meta.get("dtypes") or ["?"])
+    line = (
+        f"{name} | strength={strength:+.2f} | arch={meta.get('arch', 'unknown')} | "
+        f"{rank_str} | {meta.get('tensors', 0)} tensors | {meta.get('size_mib', 0.0):.1f} MiB ({dtype_str})"
+    )
+    if meta.get("warning"):
+        line += f" | WARN: {meta['warning']}"
+    return line
+
+
+def format_residency_status(ready_info: Dict[str, Any], reply: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    if ready_info.get("staged"):
+        parts.append("res=staged")
+    elif "resident_blocks" in ready_info and "streamed_blocks" in ready_info:
+        res_b = int(ready_info.get("resident_blocks", 0))
+        str_b = int(ready_info.get("streamed_blocks", 0))
+        tot_b = res_b + str_b
+        parts.append(f"res={res_b}/{tot_b} + stream={str_b}/{tot_b}")
+    vram_free = reply.get("vram_free_gib", ready_info.get("vram_free_gib"))
+    if vram_free is not None:
+        parts.append(f"vram_free={float(vram_free):.2f}GiB")
+    return " | ".join(parts) if parts else "res=unknown"
+
+
 # ---------------------------------------------------------------------------
 # nodes
 # ---------------------------------------------------------------------------
@@ -281,8 +383,8 @@ class FastKreaLora:
             },
         }
 
-    RETURN_TYPES = ("FK_LORA",)
-    RETURN_NAMES = ("lora",)
+    RETURN_TYPES = ("FK_LORA", "STRING")
+    RETURN_NAMES = ("lora", "info")
     FUNCTION = "select"
     CATEGORY = CATEGORY_COMMON
 
@@ -305,7 +407,11 @@ class FastKreaLora:
                     break
         if path is None:
             raise FastKreaError(f"LoRA file not found: {lora}")
-        return ({"path": path, "strength": float(strength), "name": lora},)
+        meta = inspect_lora_safetensors(path)
+        summary = format_lora_summary(lora, float(strength), meta)
+        log(f"LoRA selected: {summary}")
+        spec = {"path": path, "strength": float(strength), "name": lora, "meta": meta}
+        return {"ui": {"text": [summary]}, "result": (spec, summary)}
 
 
 class FastKreaLoraStack:
@@ -318,14 +424,25 @@ class FastKreaLoraStack:
             "optional": {f"lora_{i}": ("FK_LORA",) for i in range(1, 7)},
         }
 
-    RETURN_TYPES = ("FK_LORAS",)
-    RETURN_NAMES = ("loras",)
+    RETURN_TYPES = ("FK_LORAS", "STRING")
+    RETURN_NAMES = ("loras", "info")
     FUNCTION = "stack"
     CATEGORY = CATEGORY_COMMON
 
     def stack(self, **kwargs):
         loras = [kwargs[f"lora_{i}"] for i in range(1, 7) if kwargs.get(f"lora_{i}")]
-        return (loras,)
+        lines: List[str] = []
+        arches: set[str] = set()
+        for spec in loras:
+            meta = spec.get("meta") or inspect_lora_safetensors(spec.get("path", ""))
+            arches.add(str(meta.get("arch", "unknown")))
+            lines.append(format_lora_summary(str(spec.get("name", "?")), float(spec.get("strength", 1.0)), meta))
+        if len(arches) > 1:
+            lines.append(f"WARN: mixed LoRA architectures detected: {sorted(arches)}")
+        summary = "\n".join(lines) if lines else "(empty LoRA stack)"
+        if loras:
+            log(f"LoRA stack ({len(loras)}):\n  " + summary.replace("\n", "\n  "))
+        return {"ui": {"text": [summary]}, "result": (loras, summary)}
 
 
 class FastKreaSampler:
@@ -420,10 +537,13 @@ class FastKreaSampler:
                 except OSError:
                     pass
         timings = reply.get("timings_ms", {})
-        log(
+        res_status = format_residency_status(ENGINE.ready_info(), reply)
+        status_line = (
             f"generated {reply.get('width', width)}x{reply.get('height', height)} in {elapsed:.2f}s "
-            f"(engine total {timings.get('total', 0.0) / 1000.0:.2f}s, mode={reply.get('mode', 'serve')})"
+            f"(engine {timings.get('total', 0.0) / 1000.0:.2f}s, mode={reply.get('mode', 'serve')}, "
+            f"lora_scale={float(lora_scale):.2f}, {res_status})"
         )
+        log(status_line)
 
         if unload_after:
             ENGINE.shutdown()
@@ -433,7 +553,10 @@ class FastKreaSampler:
         image = load_image_tensor(out_path)
 
         return {
-            "ui": {"images": [{"filename": filename, "subfolder": "", "type": "temp"}]},
+            "ui": {
+                "images": [{"filename": filename, "subfolder": "", "type": "temp"}],
+                "text": [status_line],
+            },
             "result": (image,),
         }
 
@@ -558,10 +681,14 @@ class FastQwen21Sampler:
                 on_progress=make_progress_callback(8),
             )
             elapsed = time.time() - t0
-            log(
+            res_status = format_residency_status(ENGINE.ready_info(), reply)
+            status_line = (
                 f"Qwen-Image-2.1 ({reply.get('mode', 'qwen21')}) generated "
-                f"{width}x{height} in {elapsed:.2f}s (refs={len(ref_paths)}, mask={bool(mask_path)}, loras={len(lora_list)})"
+                f"{width}x{height} in {elapsed:.2f}s "
+                f"(refs={len(ref_paths)}, mask={bool(mask_path)}, loras={len(lora_list)}, "
+                f"lora_mode={lora_mode}, lora_scale={eff_scale:.2f}, {res_status})"
             )
+            log(status_line)
         finally:
             for p in ref_paths + ([mask_path] if mask_path else []):
                 try:
@@ -573,7 +700,10 @@ class FastQwen21Sampler:
             raise FastKreaError(f"Qwen-Image-2.1 did not produce an image at {out_path}")
         image = load_image_tensor(out_path)
         return {
-            "ui": {"images": [{"filename": filename, "subfolder": "", "type": "temp"}]},
+            "ui": {
+                "images": [{"filename": filename, "subfolder": "", "type": "temp"}],
+                "text": [status_line],
+            },
             "result": (image,),
         }
 

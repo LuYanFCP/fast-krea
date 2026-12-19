@@ -86,6 +86,14 @@ stay stable across captures; branches are plain stream-ordered GEMMs and capture
 single request can dial the whole stack up or down; changing *which* LoRAs are loaded still requires a
 reload (the A/B tensors are uploaded at load time).
 
+### ComfyUI `Fast Common LoRA` Diagnostics (`LUY-12`)
+
+- **`Fast Common LoRA` / `Fast Common LoRA Stack`** now inspect `.safetensors` headers lazily (no weight loading) and expose a trailing `info` (`STRING`) output + UI text summarizing:
+  - detected architecture (`Krea-2` / `Qwen-Image-2.1` / `hybrid/both` / `unknown`),
+  - LoRA rank (`r=...`), tensor count, file size (`MiB`), dtype, and effective `strength`,
+  - warnings on unrecognized key layouts or mixed architectures in the same stack.
+- **`Fast Krea 2 Sampler` / `Fast Qwen-Image 2.1 Turbo Sampler`** log and return live `lora_scale`, `lora_mode`, VRAM residency (e.g. `res=26/32 + stream=6/32` or `res=staged`), and free VRAM (`GiB`) from `--serve`.
+
 ---
 
 ## 5. Measured cost (RTX 5080, NVFP4, `deepseek girl` @1.0, 8 steps, warm runs)
