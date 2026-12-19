@@ -17,7 +17,7 @@
         "Node name for S&R": "FastKreaLora"
       },
       "widgets_values": [
-        "auto",
+        "deepseek girl.safetensors",
         1.0
       ]
     },
@@ -93,7 +93,7 @@
         "Node name for S&R": "FastKreaSampler"
       },
       "widgets_values": [
-        "a red fox sitting in fresh snow under soft morning winter sunlight, 85mm f/1.4, shallow depth of field, cinematic photography",
+        "dskchan, a (blue-haired whale girl:1.2) with fin-like ears on both sides of her head and a whale tail, wearing a black and white maid dress with a white frilled apron, standing on a vast mirror-like salt lake under a deep starry night sky, warm gentle smile, cinematic photography, 85mm f/1.4",
         1024,
         1024,
         8,

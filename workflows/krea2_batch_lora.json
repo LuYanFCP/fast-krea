@@ -18,7 +18,7 @@
         "Node name for S&R": "FastKreaLora"
       },
       "widgets_values": [
-        "auto",
+        "deepseek girl.safetensors",
         1.0
       ]
     },
@@ -97,7 +97,7 @@
         "Node name for S&R": "FastKreaSampler"
       },
       "widgets_values": [
-        "cinematic portrait of a (blue-haired anime girl:1.2) standing on a mirror-like salt lake under a [dense] starry night sky, soft rim light, 85mm f/1.4",
+        "dskchan, a (blue-haired whale girl:1.2) with fin-like ears and a whale tail, wearing a black and white maid dress with a white frilled apron, standing on a mirror-like salt lake under a [dense] starry night sky, soft rim light, 85mm f/1.4",
         1024,
         1024,
         8,

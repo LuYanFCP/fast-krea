@@ -81,8 +81,23 @@ models/
 ## Usage
 
 ```powershell
-# Fastest 1024x1024 generation (~1.94s warm)
-.\build\fast-krea.exe --fp8-attn -p "a red fox sitting in fresh snow, golden hour, photorealistic" -o out.png
+# Fastest 1024x1024 Krea-2 generation (~1.94s warm)
+.\build\fast-krea.exe --fp8-attn --lora-mode side `
+  --lora "models\loras\deepseek girl.safetensors:1.0" `
+  -p "dskchan, a (blue-haired whale girl:1.2) with fin-like ears and a whale tail, wearing a black and white maid dress on a mirror-like salt lake under a starry night sky, 85mm f/1.4" `
+  -o dskchan.png
+
+# Krea-2 Img2Img + Latent Mask Inpainting
+.\build\fast-krea.exe --fp8-attn --init-image dskchan.png --mask mask.png --mask-blur 1 --denoise 1.0 `
+  -p "dskchan, holding a (glowing crystal lantern:1.3) on a mirror-like salt lake under stars" `
+  -o dskchan_inpaint.png
+
+# Qwen-Image-2.1-Turbo FP8 W8A8 Tensor Core (32/32 resident, 7.17 GiB VRAM, 233.6 ms/step)
+.\build\fast-krea.exe --model qwen21 `
+  --dit models\qwen_image_2.1_turbo\Qwen-Image-2.1-Turbo-FP8.safetensors `
+  --width 1024 --height 1024 --seed 42 `
+  -p "dskchan, a (blue-haired whale girl:1.2) with fin-like ears and a whale tail, standing on a mirror-like salt lake under a starry night sky" `
+  -o dskchan_q21_fp8.png
 
 # Interactive resident mode (load once, ~2s per prompt)
 .\build\fast-krea.exe --fp8-attn --interactive -o gen.png
