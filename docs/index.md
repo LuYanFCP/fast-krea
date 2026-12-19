@@ -29,7 +29,8 @@ This directory documents the core engineering architecture and inference optimiz
 - **BF16 Three-Stage Streaming & Overlap Pipeline**: [`images/bf16_offload_pipeline.svg`](images/bf16_offload_pipeline.svg)
 - **LoRA Side-Branch vs Weight-Space Merge Comparison**: [`images/lora_side_branch_compare.jpg`](images/lora_side_branch_compare.jpg) · [`images/lora_side_branch_zoom.jpg`](images/lora_side_branch_zoom.jpg)
 - **Krea-2 `dskchan` Img2Img & Latent Mask Inpainting Demo (`46.39 dB` unmasked)**: [`images/krea2_dskchan_inpaint_demo.png`](images/krea2_dskchan_inpaint_demo.png)
-- **Qwen-Image-2.1 `dskchan` BF16 vs FP8 W8A8 TC Demo (`235 ms/step`, `7.18 GiB`)**: [`images/qwen21_dskchan_fp8_vs_bf16.png`](images/qwen21_dskchan_fp8_vs_bf16.png)
+- **Qwen-Image-2.1 `dskchan` BF16 vs FP8 W8A8 TC Demo (`242 ms/step`, `7.22 GiB`, `26.24 dB`)**: [`images/qwen21_dskchan_fp8_vs_bf16.png`](images/qwen21_dskchan_fp8_vs_bf16.png)
+- **Krea-2 (`29_c1-st9000`) → Qwen-Image-2.1 FP8 I2I Edit (`dafeiyu` Bedroom)**: [`images/krea2_to_qwen21_dafeiyu_demo.png`](images/krea2_to_qwen21_dafeiyu_demo.png)
 
 ---
 

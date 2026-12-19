@@ -105,8 +105,11 @@ models/
 **Krea-2 Latent Mask Inpainting + Prompt Weight + `--lora-mode side`** (`1024×1024`, `3.43 s` E2E, **`46.39 dB PSNR`** unmasked):
 ![Krea-2 dskchan Inpainting Demo](docs/images/krea2_dskchan_inpaint_demo.png)
 
-**Qwen-Image-2.1-Turbo BF16 vs SM120 FP8 W8A8 Tensor Core** (`1024×1024`, `235.4 ms/step`, `7.18 GiB VRAM`):
+**Qwen-Image-2.1-Turbo BF16 vs SM120 FP8 W8A8 Tensor Core** (`1024×1024`, `242 ms/step`, `7.22 GiB VRAM`, `26.24 dB PSNR`):
 ![Qwen-Image-2.1 dskchan BF16 vs FP8](docs/images/qwen21_dskchan_fp8_vs_bf16.png)
+
+**Krea-2 (`29_c1-st9000` LoRA) → Qwen-Image-2.1 FP8 Multi-Stage I2I Edit** (`1024×1024`, `2.99 s` + `2.63 s` denoise, `9.58 GiB VRAM`):
+![Krea-2 to Qwen-Image-2.1 FP8 dafeiyu Demo](docs/images/krea2_to_qwen21_dafeiyu_demo.png)
 
 ```powershell
 
