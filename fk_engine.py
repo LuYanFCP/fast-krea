@@ -129,6 +129,50 @@ class LaunchConfig:
         )
 
 
+@dataclass
+class Qwen21LaunchConfig:
+    """Launch-time settings for a resident Qwen-Image-2.1-Turbo ``--serve`` process."""
+
+    model_dir: str = ""
+    qwen21_dir: str = ""
+    loras: List[Tuple[str, float]] = field(default_factory=list)
+    lora_mode: str = "merge"
+    max_resident_blocks: int = -1
+    prompt_cache: bool = True
+
+    def argv(self) -> List[str]:
+        args = ["--model", "qwen21"]
+        if self.model_dir:
+            args += ["--model-dir", str(self.model_dir)]
+        if self.qwen21_dir:
+            args += ["--qwen21-dir", str(self.qwen21_dir)]
+        if self.loras:
+            for path, strength in self.loras:
+                if path:
+                    args += ["--lora", f"{path}:{float(strength):g}"]
+            if self.lora_mode in ("merge", "side"):
+                args += ["--lora-mode", self.lora_mode]
+        if self.max_resident_blocks >= 0:
+            args += ["--max-resident-blocks", str(int(self.max_resident_blocks))]
+        if not self.prompt_cache:
+            args.append("--no-prompt-cache")
+        return args
+
+    def key(self) -> str:
+        return json.dumps(
+            {
+                "model": "qwen21",
+                "model_dir": self.model_dir,
+                "qwen21_dir": self.qwen21_dir,
+                "loras": [[p, round(float(s), 6)] for p, s in self.loras],
+                "lora_mode": self.lora_mode,
+                "max_resident_blocks": int(self.max_resident_blocks),
+                "prompt_cache": bool(self.prompt_cache),
+            },
+            sort_keys=True,
+        )
+
+
 class ServeProcess:
     """A resident ``fast-krea --serve`` process speaking the JSON-lines protocol."""
 
@@ -395,20 +439,39 @@ class EngineManager:
         prompt_cache: bool = True,
         exe_hint: str = "",
         timeout: float = REQUEST_TIMEOUT,
+        allow_oneshot_fallback: bool = True,
     ) -> Dict[str, Any]:
-        """Run Qwen-Image-2.1-Turbo T2I / multi-ref I2I via the native CLI.
+        """Run Qwen-Image-2.1-Turbo T2I / multi-ref I2I via a resident ``--serve`` process.
 
-        Automatically shuts down any resident Krea-2 --serve process first so the two
-        engines never compete for 16 GB WDDM VRAM.
+        Shares the same process slot as Krea-2 so switching models automatically releases
+        the previous engine's VRAM before starting the new one.
         """
         exe = find_executable(exe_hint)
         if exe is None:
             raise FastKreaError(
                 "fast-krea executable not found. Build it (cmake --build build) or set FK_EXE."
             )
-        with self._lock:
-            self._stop_locked()
+        launch = Qwen21LaunchConfig(
+            model_dir=str(model_dir),
+            qwen21_dir=str(qwen21_dir),
+            loras=[(str(p), float(s)) for p, s in (loras or []) if p],
+            lora_mode=lora_mode if lora_mode in ("merge", "side") else "merge",
+            max_resident_blocks=int(max_resident_blocks),
+            prompt_cache=bool(prompt_cache),
+        )
+        request: Dict[str, Any] = {
+            "prompt": str(prompt),
+            "out": str(out_path),
+            "width": int(width),
+            "height": int(height),
+            "seed": int(seed),
+            "tiled_vae": int(tiled_vae),
+        }
+        refs = [str(r) for r in (ref_images or []) if r]
+        for idx, rp in enumerate(refs[:4], start=1):
+            request[f"ref_image_{idx}"] = rp
 
+        def _run_qwen21_oneshot() -> Dict[str, Any]:
             argv = [
                 str(exe),
                 "--model", "qwen21",
@@ -417,30 +480,15 @@ class EngineManager:
                 "--width", str(int(width)),
                 "--height", str(int(height)),
                 "--seed", str(int(seed)),
-            ]
-            if model_dir:
-                argv += ["--model-dir", str(model_dir)]
-            if qwen21_dir:
-                argv += ["--qwen21-dir", str(qwen21_dir)]
-            for ref in (ref_images or []):
-                if ref:
-                    argv += ["--ref-image", str(ref)]
-            if loras:
-                for path, strength in loras:
-                    if path:
-                        argv += ["--lora", f"{path}:{float(strength):g}"]
-                if lora_mode in ("merge", "side"):
-                    argv += ["--lora-mode", lora_mode]
-            if max_resident_blocks >= 0:
-                argv += ["--max-resident-blocks", str(int(max_resident_blocks))]
+            ] + launch.argv()[2:]  # skip redundant ["--model", "qwen21"]
+            for ref in refs:
+                argv += ["--ref-image", ref]
             if tiled_vae == 1:
                 argv.append("--tiled-vae")
             elif tiled_vae == 0:
                 argv.append("--no-tiled-vae")
-            if not prompt_cache:
-                argv.append("--no-prompt-cache")
 
-            log(f"running Qwen-Image-2.1-Turbo: {' '.join(argv)}")
+            log(f"running Qwen-Image-2.1-Turbo (oneshot fallback): {' '.join(argv)}")
             t0 = time.time()
             try:
                 completed = subprocess.run(
@@ -472,8 +520,41 @@ class EngineManager:
                 "width": int(width),
                 "height": int(height),
                 "elapsed_s": elapsed,
-                "mode": "qwen21_i2i" if ref_images else "qwen21_t2i",
+                "mode": "qwen21_i2i_oneshot" if refs else "qwen21_t2i_oneshot",
             }
+
+        with self._lock:
+            key = (str(exe), launch.key())
+            if self._proc is None or not self._proc.alive or self._key != key:
+                self._stop_locked()
+                proc = ServeProcess(exe, launch)  # type: ignore[arg-type]
+                try:
+                    proc.start()
+                    proc.wait_ready()
+                except FastKreaError as exc:
+                    proc.stop()
+                    if not allow_oneshot_fallback:
+                        raise
+                    log(f"could not start resident Qwen-Image-2.1 engine ({exc}); using one-shot CLI")
+                    return _run_qwen21_oneshot()
+                self._proc = proc
+                self._key = key
+
+            t0 = time.time()
+            try:
+                reply = self._proc.request(request, timeout=timeout)
+            except FastKreaError as exc:
+                log(f"resident Qwen-Image-2.1 request failed: {exc}")
+                self._stop_locked()
+                if not allow_oneshot_fallback:
+                    raise
+                return _run_qwen21_oneshot()
+
+            if not reply.get("ok"):
+                raise FastKreaError(str(reply.get("error", "unknown Qwen-Image-2.1 engine error")))
+            reply["elapsed_s"] = time.time() - t0
+            reply.setdefault("mode", "qwen21_i2i_serve" if refs else "qwen21_t2i_serve")
+            return reply
 
     @property
     def ready_info(self) -> Dict[str, Any]:

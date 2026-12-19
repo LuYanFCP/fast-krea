@@ -551,13 +551,25 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
     fk::WddmVramBudget budget;
     budget.refresh();
     std::printf("================================================================\n");
-    std::printf("  fast-krea — Native CUDA Qwen-Image-2.1-Turbo T2I Engine\n");
+    std::printf("  fast-krea — Native CUDA Qwen-Image-2.1-Turbo T2I/I2I Engine\n");
     std::printf("  GPU: %s (SM %d.%d) | Usable VRAM: %.2f / %.2f GiB\n",
         prop.name, prop.major, prop.minor,
         static_cast<double>(budget.usable_bytes()) / (1024.0 * 1024.0 * 1024.0),
         static_cast<double>(budget.total_bytes()) / (1024.0 * 1024.0 * 1024.0));
-    std::printf("  Resolution: %dx%d | Schedule: 8-step Turbo | Seed: %llu\n",
-        opt.width, opt.height, static_cast<unsigned long long>(opt.seed));
+    if (!opt.serve) {
+        std::printf("  Resolution: %dx%d | Schedule: 8-step Turbo | Seed: %llu\n",
+            opt.width, opt.height, static_cast<unsigned long long>(opt.seed));
+    } else {
+        std::printf("  Mode: --serve (JSON-lines requests on stdin, replies prefixed with %s)\n",
+            kProtocolPrefix);
+    }
+    if (!opt.loras.empty()) {
+        std::printf("  LoRAs (%zu):", opt.loras.size());
+        for (const auto& l : opt.loras) {
+            std::printf(" %s (%.2f)", std::filesystem::path(l.path).filename().string().c_str(), l.strength);
+        }
+        std::printf("\n");
+    }
     std::printf("================================================================\n");
 
     std::string err;
@@ -570,55 +582,81 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
     PromptEmbeddingCache prompt_cache;
     prompt_cache.init(opt.te_path, opt.enable_prompt_cache);
 
-    // Pre-encode reference images once (if --ref-image was provided)
-    const bool is_i2i = !opt.ref_images.empty();
+    const fk::LoraMode q21_lora_mode = opt.lora_mode_explicit ? opt.lora_mode : fk::LoraMode::Merge;
+    fk::QwenImage21DitEngine dit;
+    int dit_loaded_w = 0;
+    int dit_loaded_h = 0;
+    int dit_loaded_max_prefix = 0;
+
+    auto unload_dit = [&]() {
+        if (dit.is_loaded()) {
+            dit.unload();
+            dit_loaded_w = 0;
+            dit_loaded_h = 0;
+            dit_loaded_max_prefix = 0;
+        }
+    };
+
+    // Cached reference image encodings for CLI batch mode (same --ref-image across multiple --prompt)
+    std::vector<std::string> cached_ref_paths;
+    int cached_ref_area = 0;
     std::vector<fk::QwenImage21RefLatent> ref_latents;
     std::vector<fk::Qwen3VisionOutput> vis_outputs;
     std::vector<int> vis_token_counts;
     int total_ref_latent_tokens = 0;
 
-    if (is_i2i) {
+    auto encode_refs_if_needed = [&](const std::vector<std::string>& ref_images, int width, int height, std::string* rerr) -> bool {
+        const int target_area = width * height;
+        if (ref_images.empty()) {
+            cached_ref_paths.clear();
+            cached_ref_area = 0;
+            ref_latents.clear();
+            vis_outputs.clear();
+            vis_token_counts.clear();
+            total_ref_latent_tokens = 0;
+            return true;
+        }
+        if (ref_images == cached_ref_paths && target_area == cached_ref_area && !ref_latents.empty()) {
+            return true;
+        }
+        unload_dit();
+
         struct LoadedRef {
             int w = 0, h = 0;
             std::vector<uint8_t> rgba;
             std::vector<uint8_t> rgb;
         };
-        std::vector<LoadedRef> loaded_refs(opt.ref_images.size());
-        const int target_area = opt.width * opt.height;
-        for (size_t ri = 0; ri < opt.ref_images.size(); ++ri) {
+        std::vector<LoadedRef> loaded_refs(ref_images.size());
+        for (size_t ri = 0; ri < ref_images.size(); ++ri) {
             int sw = 0, sh = 0;
             std::vector<uint8_t> raw_rgba;
-            if (!fk::load_image_rgba(opt.ref_images[ri], sw, sh, raw_rgba, &err)) {
-                std::fprintf(stderr, "Error loading --ref-image '%s': %s\n", opt.ref_images[ri].c_str(), err.c_str());
-                return 1;
+            if (!fk::load_image_rgba(ref_images[ri], sw, sh, raw_rgba, rerr)) {
+                return false;
             }
             auto [rw, rh] = fk::calculate_qwen21_dimensions(target_area, static_cast<double>(sw) / static_cast<double>(sh));
             loaded_refs[ri].w = rw;
             loaded_refs[ri].h = rh;
-            if (!fk::resize_image_rgba(raw_rgba.data(), sw, sh, rw, rh, loaded_refs[ri].rgba, &err)) {
-                std::fprintf(stderr, "Error resizing --ref-image '%s': %s\n", opt.ref_images[ri].c_str(), err.c_str());
-                return 1;
+            if (!fk::resize_image_rgba(raw_rgba.data(), sw, sh, rw, rh, loaded_refs[ri].rgba, rerr)) {
+                return false;
             }
             fk::flatten_rgba_over_white_rgb(loaded_refs[ri].rgba.data(), rw, rh, loaded_refs[ri].rgb);
-            std::printf("[Stage 0] Loaded ref[%zu] %s (%dx%d -> %dx%d)\n", ri, opt.ref_images[ri].c_str(), sw, sh, rw, rh);
+            std::printf("[Stage 0] Loaded ref[%zu] %s (%dx%d -> %dx%d)\n", ri, ref_images[ri].c_str(), sw, sh, rw, rh);
         }
 
-        // Stage 0a: VAE Encode ref images -> unload VAE encoder
+        ref_latents.clear();
+        ref_latents.resize(loaded_refs.size());
+        total_ref_latent_tokens = 0;
         {
             fk::Qwen21VaeEncoder vae_enc;
-            if (!vae_enc.load(opt.vae_path, &err)) {
-                std::fprintf(stderr, "Error loading Qwen-Image-2.1 VAE encoder: %s\n", err.c_str());
-                return 1;
-            }
-            ref_latents.resize(loaded_refs.size());
+            if (!vae_enc.load(opt.vae_path, rerr)) return false;
             for (size_t ri = 0; ri < loaded_refs.size(); ++ri) {
                 fk::Qwen21VaeEncodeStats es{};
                 ref_latents[ri].h_lat = loaded_refs[ri].h / 16;
                 ref_latents[ri].w_lat = loaded_refs[ri].w / 16;
                 if (!vae_enc.encode_rgba_u8(loaded_refs[ri].rgba.data(), loaded_refs[ri].w, loaded_refs[ri].h,
-                                            ref_latents[ri].nchw_f32, true, &es, &err)) {
-                    std::fprintf(stderr, "Error VAE-encoding ref[%zu]: %s\n", ri, err.c_str());
-                    return 1;
+                                            ref_latents[ri].nchw_f32, true, &es, rerr)) {
+                    vae_enc.unload();
+                    return false;
                 }
                 total_ref_latent_tokens += ref_latents[ri].h_lat * ref_latents[ri].w_lat;
                 std::printf("[Stage 0a] VAE-encoded ref[%zu] -> [64, %d, %d] in %.1f ms\n",
@@ -627,20 +665,18 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
             vae_enc.unload();
         }
 
-        // Stage 0b: Qwen3-VL-8B Vision Encode ref images -> unload Vision encoder
+        vis_outputs.clear();
+        vis_outputs.resize(loaded_refs.size());
+        vis_token_counts.clear();
+        vis_token_counts.resize(loaded_refs.size());
         {
             fk::Qwen3VLVisionEncoder vis_enc;
-            if (!vis_enc.load(opt.te_path, &err)) {
-                std::fprintf(stderr, "Error loading Qwen3-VL Vision Encoder: %s\n", err.c_str());
-                return 1;
-            }
-            vis_outputs.resize(loaded_refs.size());
-            vis_token_counts.resize(loaded_refs.size());
+            if (!vis_enc.load(opt.te_path, rerr)) return false;
             for (size_t ri = 0; ri < loaded_refs.size(); ++ri) {
                 if (!vis_enc.encode_rgb_u8(loaded_refs[ri].rgb.data(), loaded_refs[ri].w, loaded_refs[ri].h,
-                                           vis_outputs[ri], &err)) {
-                    std::fprintf(stderr, "Error vision-encoding ref[%zu]: %s\n", ri, err.c_str());
-                    return 1;
+                                           vis_outputs[ri], rerr)) {
+                    vis_enc.unload();
+                    return false;
                 }
                 vis_token_counts[ri] = vis_outputs[ri].num_merged_tokens;
                 std::printf("[Stage 0b] Vision-encoded ref[%zu] -> %d slots (%dx%d) in %.1f ms\n",
@@ -649,13 +685,42 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
             }
             vis_enc.unload();
         }
-    }
 
-    for (size_t pi = 0; pi < opt.prompts.size(); ++pi) {
+        cached_ref_paths = ref_images;
+        cached_ref_area = target_area;
+        return true;
+    };
+
+    struct Q21ReqResult {
+        bool ok = false;
+        std::string error;
+        double te_ms = 0.0;
+        double dit_ms = 0.0;
+        double vae_ms = 0.0;
+        double total_ms = 0.0;
+        int tokens_in = 0;
+        int tokens_out = 0;
+        size_t nan_cnt = 0;
+    };
+
+    auto run_q21_one = [&](const std::string& prompt,
+                           const std::string& out_png,
+                           int width,
+                           int height,
+                           uint64_t seed,
+                           int tiled_vae,
+                           const std::vector<std::string>& ref_images,
+                           Q21ReqResult& res) -> bool {
+        res = Q21ReqResult{};
         const auto t_all_0 = Clock::now();
-        const std::string& prompt = opt.prompts[pi];
-        const std::string out_png = indexed_output_path(opt.output_path, pi, opt.prompts.size());
-        const uint64_t seed = opt.seed + pi;
+        const bool is_i2i = !ref_images.empty();
+        std::string rerr;
+
+        if (!encode_refs_if_needed(ref_images, width, height, &rerr)) {
+            res.error = rerr;
+            std::fprintf(stderr, "Error encoding reference images: %s\n", rerr.c_str());
+            return false;
+        }
 
         int drop_prefix = 0;
         std::vector<uint8_t> vlm_img_mask;
@@ -669,6 +734,8 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
         const int tokens_in = static_cast<int>(tok_ids.size());
         const int tokens_out = tokens_in - drop_prefix;
         const size_t emb_bytes = static_cast<size_t>(tokens_out) * 4096ULL * sizeof(uint16_t);
+        res.tokens_in = tokens_in;
+        res.tokens_out = tokens_out;
 
         // Stage 1: Qwen3-VL-8B BF16 Text/Multimodal Encoder (or prompt cache hit for T2I)
         std::vector<uint8_t> h_prompt_embeds;
@@ -679,31 +746,40 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
         if (cache_hit) {
             std::printf("[Stage 1/3] Prompt cache hit (%s): tokens=%d->%d (0.0 ms)\n", cache_hit, tokens_in, tokens_out);
         } else {
+            // Qwen3-VL-8B needs ~13 GiB VRAM, so unload DiT before loading TE
+            unload_dit();
+            const auto t_te0 = Clock::now();
             fk::Qwen3TextEncoder encoder;
-            if (!encoder.load(opt.te_path, std::max(512, tokens_in + 64), &err, fk::Qwen3OutputMode::LastLayerPreNorm)) {
-                std::fprintf(stderr, "Error loading Qwen3-VL-8B (%s): %s\n", opt.te_path.c_str(), err.c_str());
-                return 1;
+            if (!encoder.load(opt.te_path, std::max(512, tokens_in + 64), &rerr, fk::Qwen3OutputMode::LastLayerPreNorm)) {
+                res.error = "Error loading Qwen3-VL-8B: " + rerr;
+                std::fprintf(stderr, "%s\n", res.error.c_str());
+                return false;
             }
             te_load_ms = encoder.last_load_ms();
             void* d_emb = nullptr;
             if (cudaMalloc(&d_emb, emb_bytes) != cudaSuccess) {
-                std::fprintf(stderr, "Error: cudaMalloc failed for prompt embeds\n");
-                return 1;
+                encoder.unload();
+                res.error = "cudaMalloc failed for prompt embeds";
+                std::fprintf(stderr, "%s\n", res.error.c_str());
+                return false;
             }
             fk::TextEncodeResult te_res{};
             const bool enc_ok = is_i2i
-                ? encoder.encode_tokens_multimodal(tok_ids, vis_outputs, d_emb, drop_prefix, nullptr, &te_res, &err)
-                : encoder.encode_tokens(tok_ids, d_emb, drop_prefix, nullptr, &te_res, &err);
+                ? encoder.encode_tokens_multimodal(tok_ids, vis_outputs, d_emb, drop_prefix, nullptr, &te_res, &rerr)
+                : encoder.encode_tokens(tok_ids, d_emb, drop_prefix, nullptr, &te_res, &rerr);
             if (!enc_ok) {
-                std::fprintf(stderr, "Error encoding prompt: %s\n", err.c_str());
                 cudaFree(d_emb);
-                return 1;
+                encoder.unload();
+                res.error = "Error encoding prompt: " + rerr;
+                std::fprintf(stderr, "%s\n", res.error.c_str());
+                return false;
             }
             te_run_ms = te_res.prefill_ms;
             h_prompt_embeds.resize(emb_bytes);
             cudaMemcpy(h_prompt_embeds.data(), d_emb, emb_bytes, cudaMemcpyDeviceToHost);
             cudaFree(d_emb);
             encoder.unload();
+            res.te_ms = elapsed_ms(t_te0, Clock::now());
             if (!is_i2i) {
                 prompt_cache.put("qwen21|" + prompt, tokens_in, tokens_out, h_prompt_embeds.data(), emb_bytes);
             }
@@ -711,80 +787,271 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
                 is_i2i ? "multimodal" : "text", te_load_ms, te_run_ms, tokens_in, tokens_out, vram_free_gib());
         }
 
-        // Stage 2: Qwen-Image-2.1-Turbo 7B BF16 DiT (8-step flow matching + Prefix KV cache)
-        const int h_lat = opt.height / 16;
-        const int w_lat = opt.width / 16;
+        // Stage 2: Qwen-Image-2.1-Turbo 7B BF16 DiT (kept resident across --serve requests!)
+        const int h_lat = height / 16;
+        const int w_lat = width / 16;
         std::vector<float> h_latents;
         generate_gaussian_latent(h_latents, 64, h_lat, w_lat, seed);
 
         int total_vis_slots = 0;
         for (int c : vis_token_counts) total_vis_slots += c;
-        const int total_prefix_tokens = (tokens_out - total_vis_slots) + total_ref_latent_tokens;
+        const int total_prefix_tokens = std::max(64, (tokens_out - total_vis_slots) + total_ref_latent_tokens);
 
-        const fk::LoraMode q21_lora_mode = opt.lora_mode_explicit ? opt.lora_mode : fk::LoraMode::Merge;
-        fk::QwenImage21DitEngine dit;
-        if (!dit.load(opt.dit_path, opt.width, opt.height, std::max(64, total_prefix_tokens),
-                      opt.max_resident_blocks, &err, opt.loras, q21_lora_mode)) {
-            std::fprintf(stderr, "Error loading Qwen-Image-2.1 DiT (%s): %s\n", opt.dit_path.c_str(), err.c_str());
-            return 1;
+        const bool need_reload_dit = !dit.is_loaded() ||
+                                     (dit_loaded_w != width) ||
+                                     (dit_loaded_h != height) ||
+                                     (total_prefix_tokens > dit_loaded_max_prefix);
+        if (need_reload_dit) {
+            unload_dit();
+            int eff_max_res = opt.max_resident_blocks;
+            if (opt.serve && eff_max_res < 0) {
+                // In --serve mode, reserve ~1.3 GiB headroom for Qwen21VaeDecoder (483 MiB weights + workspace)
+                // so DiT stays resident across requests and skips the 5-14 s reload every time.
+                budget.refresh();
+                constexpr size_t kQ21BlockBytes = 416ULL * 1024ULL * 1024ULL;
+                constexpr size_t kQ21MiscAndVaeReserve = 2600ULL * 1024ULL * 1024ULL;
+                const size_t usable = budget.usable_bytes();
+                const int fit = (usable > kQ21MiscAndVaeReserve)
+                    ? static_cast<int>((usable - kQ21MiscAndVaeReserve) / kQ21BlockBytes)
+                    : 0;
+                eff_max_res = std::clamp(fit, 0, 27);
+            }
+            if (!dit.load(opt.dit_path, width, height, total_prefix_tokens,
+                          eff_max_res, &rerr, opt.loras, q21_lora_mode)) {
+                res.error = "Error loading Qwen-Image-2.1 DiT: " + rerr;
+                std::fprintf(stderr, "%s\n", res.error.c_str());
+                return false;
+            }
+            dit_loaded_w = width;
+            dit_loaded_h = height;
+            dit_loaded_max_prefix = total_prefix_tokens;
+            if (!opt.loras.empty()) {
+                std::printf("[Stage 2/3] Qwen-Image-2.1 LoRA (%s): %zu file(s), matched=%zu, unmatched=%zu, "
+                            "merged=%zu layers, side=%zu layers (%.1f MiB VRAM)\n",
+                    q21_lora_mode == fk::LoraMode::Merge ? "merge+side" : "side",
+                    opt.loras.size(), dit.lora_matched_pairs(), dit.lora_unmatched_pairs(),
+                    dit.lora_merged_layers(), dit.lora_side_layers(),
+                    static_cast<double>(dit.lora_vram_bytes()) / (1024.0 * 1024.0));
+            }
+        } else {
+            std::printf("[Stage 2/3] Reusing resident Qwen-Image-2.1 DiT (0 ms load)\n");
         }
-        if (!opt.loras.empty()) {
-            std::printf("[Stage 2/3] Qwen-Image-2.1 LoRA (%s): %zu file(s), matched=%zu, unmatched=%zu, "
-                        "merged=%zu layers, side=%zu layers (%.1f MiB VRAM)\n",
-                q21_lora_mode == fk::LoraMode::Merge ? "merge+side" : "side",
-                opt.loras.size(), dit.lora_matched_pairs(), dit.lora_unmatched_pairs(),
-                dit.lora_merged_layers(), dit.lora_side_layers(),
-                static_cast<double>(dit.lora_vram_bytes()) / (1024.0 * 1024.0));
-        }
+
         void* d_prompt = nullptr;
-        cudaMalloc(&d_prompt, emb_bytes);
+        if (cudaMalloc(&d_prompt, emb_bytes) != cudaSuccess) {
+            res.error = "cudaMalloc failed for d_prompt";
+            std::fprintf(stderr, "%s\n", res.error.c_str());
+            return false;
+        }
         cudaMemcpy(d_prompt, h_prompt_embeds.data(), emb_bytes, cudaMemcpyHostToDevice);
 
         fk::QwenImage21DenoiseStats dit_stats{};
+        const auto t_dit0 = Clock::now();
         const bool denoise_ok = is_i2i
-            ? dit.denoise_i2i(d_prompt, tokens_out, vlm_img_mask, ref_latents, opt.width, opt.height, h_latents.data(), {}, &dit_stats, &err)
-            : dit.denoise_t2i(d_prompt, tokens_out, opt.width, opt.height, h_latents.data(), {}, &dit_stats, &err);
-        if (!denoise_ok) {
-            std::fprintf(stderr, "Error in Qwen-Image-2.1 DiT denoise: %s\n", err.c_str());
-            cudaFree(d_prompt);
-            return 1;
-        }
+            ? dit.denoise_i2i(d_prompt, tokens_out, vlm_img_mask, ref_latents, width, height, h_latents.data(), {}, &dit_stats, &rerr)
+            : dit.denoise_t2i(d_prompt, tokens_out, width, height, h_latents.data(), {}, &dit_stats, &rerr);
         cudaFree(d_prompt);
-        dit.unload();
+        if (!denoise_ok) {
+            res.error = "Error in Qwen-Image-2.1 DiT denoise: " + rerr;
+            std::fprintf(stderr, "%s\n", res.error.c_str());
+            return false;
+        }
+        res.dit_ms = elapsed_ms(t_dit0, Clock::now());
 
         size_t nan_cnt = 0;
         for (float v : h_latents) if (!std::isfinite(v)) ++nan_cnt;
+        res.nan_cnt = nan_cnt;
         std::printf("[Stage 2/3] Qwen-Image-2.1 DiT (%d res + %d stream): load=%.1f ms, step0=%.1f ms, "
                     "decode_avg=%.1f ms, denoise=%.1f ms, peak_vram=%.2f GiB, nan=%zu\n",
             dit_stats.num_resident_blocks, dit_stats.num_streamed_blocks,
-            dit_stats.load_ms, dit_stats.step0_prefill_ms, dit_stats.decode_steps_avg_ms,
+            need_reload_dit ? dit_stats.load_ms : 0.0,
+            dit_stats.step0_prefill_ms, dit_stats.decode_steps_avg_ms,
             dit_stats.total_denoise_ms,
             static_cast<double>(dit_stats.peak_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
             nan_cnt);
 
-        // Stage 3: AutoencoderKLQwenImage21 64-ch 16x RGBA Tiled VAE Decoder
-        fk::Qwen21VaeDecoder vae;
-        const auto tv0 = Clock::now();
-        if (!vae.load(opt.vae_path, &err)) {
-            std::fprintf(stderr, "Error loading Qwen-Image-2.1 VAE (%s): %s\n", opt.vae_path.c_str(), err.c_str());
-            return 1;
-        }
-        const double vae_load_ms = elapsed_ms(tv0, Clock::now());
-        fk::Qwen21VaeDecodeConfig vcfg{};
-        if (opt.tiled_vae == 0) vcfg.enable_tiling = false;
+        // Stage 3: AutoencoderKLQwenImage21 64-ch 16x RGBA VAE Decoder
+        // In --serve mode, try keeping DiT resident across VAE so subsequent cache-hit requests skip DiT reload.
+        auto run_vae = [&](std::string* verr, fk::Qwen21VaeDecodeStats& vstats, double& vae_load_ms) -> bool {
+            fk::Qwen21VaeDecoder vae;
+            const auto tv0 = Clock::now();
+            if (!vae.load(opt.vae_path, verr)) return false;
+            vae_load_ms = elapsed_ms(tv0, Clock::now());
+            fk::Qwen21VaeDecodeConfig vcfg{};
+            if (tiled_vae == 0) {
+                vcfg.enable_tiling = false;
+            } else if (dit.is_loaded()) {
+                // Keep activation peak well inside remaining VRAM so WDDM never spills VAE to shared memory.
+                vcfg.enable_tiling = true;
+                vcfg.tile_size = 32;
+                vcfg.tile_overlap = 4;
+            }
+            const bool ok = vae.decode_to_png(h_latents.data(), h_lat, w_lat, out_png, vcfg, &vstats, verr);
+            vae.unload();
+            return ok;
+        };
+
+        const auto t_vae_all0 = Clock::now();
+        double vae_load_ms = 0.0;
         fk::Qwen21VaeDecodeStats vstats{};
-        if (!vae.decode_to_png(h_latents.data(), h_lat, w_lat, out_png, vcfg, &vstats, &err)) {
-            std::fprintf(stderr, "Error decoding Qwen-Image-2.1 VAE: %s\n", err.c_str());
-            return 1;
+        bool vae_ok = false;
+
+        if (!opt.serve) {
+            unload_dit();
+            vae_ok = run_vae(&rerr, vstats, vae_load_ms);
+        } else {
+            bool unloaded_for_vae = false;
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                const size_t min_vae_headroom = 640ULL * 1024ULL * 1024ULL;
+                if (free_b < min_vae_headroom) {
+                    std::printf("[Stage 3/3] Free VRAM before VAE is %.0f MiB (<640 MiB); unloading DiT\n",
+                                static_cast<double>(free_b) / (1024.0 * 1024.0));
+                    unload_dit();
+                    unloaded_for_vae = true;
+                } else {
+                    std::printf("[Stage 3/3] Trying VAE with DiT resident (%.0f MiB free VRAM)...\n",
+                                static_cast<double>(free_b) / (1024.0 * 1024.0));
+                }
+            }
+            if (run_vae(&rerr, vstats, vae_load_ms)) {
+                vae_ok = true;
+                if (dit.is_loaded()) {
+                    std::printf("[Stage 3/3] Kept Qwen-Image-2.1 DiT resident across VAE\n");
+                }
+            } else if (!unloaded_for_vae && dit.is_loaded()) {
+                std::printf("[Stage 3/3] VAE tight with DiT resident (%s); unloading DiT and retrying...\n", rerr.c_str());
+                cudaGetLastError();
+                unload_dit();
+                rerr.clear();
+                vstats = fk::Qwen21VaeDecodeStats{};
+                vae_ok = run_vae(&rerr, vstats, vae_load_ms);
+            }
         }
-        vae.unload();
-        const double total_ms = elapsed_ms(t_all_0, Clock::now());
+        if (!vae_ok) {
+            res.error = "Error decoding Qwen-Image-2.1 VAE: " + rerr;
+            std::fprintf(stderr, "%s\n", res.error.c_str());
+            return false;
+        }
+        res.vae_ms = elapsed_ms(t_vae_all0, Clock::now());
+        res.total_ms = elapsed_ms(t_all_0, Clock::now());
+        res.ok = true;
         std::printf("[Stage 3/3] Qwen-Image-2.1 VAE (%dx%d tiles): load=%.1f ms, decode=%.1f ms, weights=%.1f MiB\n",
             vstats.num_tiles_x, vstats.num_tiles_y, vae_load_ms, vstats.total_ms,
             static_cast<double>(vstats.weight_vram_bytes) / (1024.0 * 1024.0));
         std::printf("[DONE] Saved %s (%dx%d RGBA PNG) in %.2f s\n",
-            out_png.c_str(), opt.width, opt.height, total_ms / 1000.0);
+            out_png.c_str(), width, height, res.total_ms / 1000.0);
+        return true;
+    };
+
+    for (size_t pi = 0; pi < opt.prompts.size(); ++pi) {
+        const std::string out_png = indexed_output_path(opt.output_path, pi, opt.prompts.size());
+        Q21ReqResult res;
+        if (!run_q21_one(opt.prompts[pi], out_png, opt.width, opt.height, opt.seed + pi, opt.tiled_vae, opt.ref_images, res)) {
+            return 1;
+        }
     }
+
+    if (opt.serve) {
+        std::string ready = "{\"event\":\"ready\",\"version\":\"" + std::string(kEngineVersion) +
+                            "\",\"model\":\"qwen21\"" +
+                            ",\"gpu\":\"" + fk::json_escape(prop.name) + "\"" +
+                            ",\"sm\":\"" + std::to_string(prop.major) + "." + std::to_string(prop.minor) + "\"" +
+                            ",\"format\":\"BF16\",\"staged\":true" +
+                            ",\"vram_free_gib\":" + format_double(vram_free_gib(), 2) + "}";
+        emit_protocol(ready);
+
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+
+            fk::JsonObject req_json;
+            std::string perr;
+            if (!req_json.parse(line, &perr)) {
+                emit_protocol("{\"id\":null,\"ok\":false,\"error\":\"invalid JSON request: " +
+                              fk::json_escape(perr) + "\"}");
+                continue;
+            }
+            const std::string id_raw = req_json.raw("id");
+
+            std::string cmd = "generate";
+            req_json.get_string("cmd", cmd);
+            if (cmd == "quit") {
+                emit_protocol("{\"id\":" + id_raw + ",\"ok\":true,\"bye\":true}");
+                break;
+            }
+            if (cmd == "ping") {
+                emit_protocol("{\"id\":" + id_raw + ",\"ok\":true,\"pong\":true}");
+                continue;
+            }
+            if (cmd != "generate") {
+                emit_protocol("{\"id\":" + id_raw + ",\"ok\":false,\"error\":\"unknown cmd '" +
+                              fk::json_escape(cmd) + "'\"}");
+                continue;
+            }
+
+            std::string prompt, out_png;
+            std::string verr;
+            if (!req_json.get_string("prompt", prompt) || prompt.empty()) {
+                verr = "\"prompt\" must be a non-empty string";
+            } else if (!req_json.get_string("out", out_png) || out_png.empty()) {
+                verr = "\"out\" must be a non-empty output PNG path";
+            }
+            int width = opt.width, height = opt.height;
+            uint64_t seed = opt.seed;
+            int tiled_vae = opt.tiled_vae;
+            long long iv = 0;
+            unsigned long long uv = 0;
+            bool bv = false;
+            if (req_json.get_uint("seed", uv)) seed = static_cast<uint64_t>(uv);
+            if (req_json.get_int("width", iv)) width = static_cast<int>(iv);
+            if (req_json.get_int("height", iv)) height = static_cast<int>(iv);
+            if (req_json.get_int("tiled_vae", iv)) tiled_vae = static_cast<int>(iv);
+            if (req_json.get_bool("tiled_vae", bv)) tiled_vae = bv ? 1 : 0;
+
+            std::vector<std::string> req_refs;
+            for (int ri = 1; ri <= 4; ++ri) {
+                std::string rp;
+                if (req_json.get_string("ref_image_" + std::to_string(ri), rp) && !rp.empty()) {
+                    req_refs.push_back(rp);
+                }
+            }
+
+            if (verr.empty() && (width < 64 || height < 64)) {
+                verr = "invalid dimensions (min 64x64)";
+            }
+            if (!verr.empty()) {
+                emit_protocol("{\"id\":" + id_raw + ",\"ok\":false,\"error\":\"" + fk::json_escape(verr) + "\"}");
+                continue;
+            }
+            width = round_up(width, 32);
+            height = round_up(height, 32);
+
+            Q21ReqResult res;
+            const bool ok = run_q21_one(prompt, out_png, width, height, seed, tiled_vae, req_refs, res);
+            std::string reply = "{\"id\":" + id_raw + ",\"ok\":" + (ok ? "true" : "false");
+            if (ok) {
+                reply += ",\"out\":\"" + fk::json_escape(out_png) + "\"";
+                reply += ",\"width\":" + std::to_string(width);
+                reply += ",\"height\":" + std::to_string(height);
+                reply += ",\"seed\":" + std::to_string(seed);
+                reply += ",\"tokens_in\":" + std::to_string(res.tokens_in);
+                reply += ",\"tokens_out\":" + std::to_string(res.tokens_out);
+                reply += ",\"timings_ms\":{\"te\":" + format_double(res.te_ms, 1) +
+                         ",\"dit\":" + format_double(res.dit_ms, 1) +
+                         ",\"vae\":" + format_double(res.vae_ms, 1) +
+                         ",\"total\":" + format_double(res.total_ms, 1) + "}";
+                reply += ",\"vram_free_gib\":" + format_double(vram_free_gib(), 2);
+            } else {
+                reply += ",\"error\":\"" + fk::json_escape(res.error) + "\"";
+            }
+            reply += "}";
+            emit_protocol(reply);
+        }
+    }
+
+    unload_dit();
     return 0;
 }
 
