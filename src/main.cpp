@@ -62,6 +62,8 @@ struct CliOptions {
     std::string model_type = "krea2"; // "krea2" or "qwen21"
     std::vector<std::string> prompts;
     std::vector<std::string> ref_images; // --ref-image <path> (repeatable for --model qwen21 I2I)
+    std::string mask_path;               // --mask <path> (white=inpaint, black=preserve for --model qwen21)
+    int mask_blur = 1;                   // --mask-blur <int> (latent-space box-blur feather radius)
     std::string neg_prompt;
     std::string output_path = "output.png";
     std::string model_dir = "models";
@@ -294,6 +296,8 @@ void print_usage(const char* argv0) {
         "  --qwen21-dir <dir>            Override Qwen-Image-2.1-Turbo root directory\n"
         "  --model <krea2|qwen21>        Model family: krea2 (default) or qwen21 (Qwen-Image-2.1-Turbo T2I/I2I)\n"
         "  --ref-image <path>            Reference image for Qwen-Image-2.1 I2I editing (repeatable)\n"
+        "  --mask <path>                 Inpainting mask PNG (white=regenerate, black=keep) for qwen21\n"
+        "  --mask-blur <int>             Latent-space mask feather radius in patches (default: 1)\n"
         "  --dit <path>                  Override DiT safetensors path (NVFP4 / FP8_E4M3 / BF16)\n"
         "  --lora <path>[:<strength>]    Stack LoRA safetensors (repeatable; default strength=1.0)\n"
         "  --lora-mode <side|merge>      side = runtime BF16 branch, quantized weights stay bit-exact (default)\n"
@@ -406,6 +410,14 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             const char* v = need(a.c_str());
             if (!v) return false;
             opt.ref_images.emplace_back(v);
+        } else if (a == "--mask") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            opt.mask_path = v;
+        } else if (a == "--mask-blur") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            opt.mask_blur = std::max(0, std::atoi(v));
         } else if (a == "--dit") {
             const char* v = need(a.c_str());
             if (!v) return false;
@@ -547,6 +559,78 @@ std::string format_double(double v, int precision = 3) {
     return std::string(buf);
 }
 
+bool load_qwen21_latent_mask(
+    const std::string& path,
+    int width,
+    int height,
+    int blur_radius,
+    std::vector<float>& mask_hw_out,
+    std::string* err_out) {
+    int mw = 0, mh = 0;
+    std::vector<uint8_t> raw_rgba;
+    if (!fk::load_image_rgba(path, mw, mh, raw_rgba, err_out)) {
+        return false;
+    }
+    std::vector<uint8_t> rgba;
+    if (mw != width || mh != height) {
+        if (!fk::resize_image_rgba(raw_rgba.data(), mw, mh, width, height, rgba, err_out)) {
+            return false;
+        }
+    } else {
+        rgba = std::move(raw_rgba);
+    }
+
+    const int h_lat = height / 16;
+    const int w_lat = width / 16;
+    mask_hw_out.assign(static_cast<size_t>(h_lat) * static_cast<size_t>(w_lat), 0.0f);
+    for (int ly = 0; ly < h_lat; ++ly) {
+        for (int lx = 0; lx < w_lat; ++lx) {
+            double sum = 0.0;
+            for (int dy = 0; dy < 16; ++dy) {
+                const int py = ly * 16 + dy;
+                for (int dx = 0; dx < 16; ++dx) {
+                    const int px = lx * 16 + dx;
+                    const size_t idx = (static_cast<size_t>(py) * static_cast<size_t>(width) + static_cast<size_t>(px)) * 4ULL;
+                    const double lum = (0.299 * rgba[idx] + 0.587 * rgba[idx + 1] + 0.114 * rgba[idx + 2]) / 255.0;
+                    sum += lum;
+                }
+            }
+            mask_hw_out[static_cast<size_t>(ly) * static_cast<size_t>(w_lat) + static_cast<size_t>(lx)] =
+                static_cast<float>(std::clamp(sum / 256.0, 0.0, 1.0));
+        }
+    }
+
+    // Optional separable box-blur feathering in latent space
+    if (blur_radius > 0) {
+        std::vector<float> tmp(mask_hw_out.size(), 0.0f);
+        for (int ly = 0; ly < h_lat; ++ly) {
+            for (int lx = 0; lx < w_lat; ++lx) {
+                float acc = 0.0f;
+                int cnt = 0;
+                for (int dx = -blur_radius; dx <= blur_radius; ++dx) {
+                    const int nx = std::clamp(lx + dx, 0, w_lat - 1);
+                    acc += mask_hw_out[static_cast<size_t>(ly) * static_cast<size_t>(w_lat) + static_cast<size_t>(nx)];
+                    ++cnt;
+                }
+                tmp[static_cast<size_t>(ly) * static_cast<size_t>(w_lat) + static_cast<size_t>(lx)] = acc / static_cast<float>(cnt);
+            }
+        }
+        for (int ly = 0; ly < h_lat; ++ly) {
+            for (int lx = 0; lx < w_lat; ++lx) {
+                float acc = 0.0f;
+                int cnt = 0;
+                for (int dy = -blur_radius; dy <= blur_radius; ++dy) {
+                    const int ny = std::clamp(ly + dy, 0, h_lat - 1);
+                    acc += tmp[static_cast<size_t>(ny) * static_cast<size_t>(w_lat) + static_cast<size_t>(lx)];
+                    ++cnt;
+                }
+                mask_hw_out[static_cast<size_t>(ly) * static_cast<size_t>(w_lat) + static_cast<size_t>(lx)] = acc / static_cast<float>(cnt);
+            }
+        }
+    }
+    return true;
+}
+
 int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
     fk::WddmVramBudget budget;
     budget.refresh();
@@ -600,23 +684,26 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
     // Cached reference image encodings for CLI batch mode (same --ref-image across multiple --prompt)
     std::vector<std::string> cached_ref_paths;
     int cached_ref_area = 0;
+    bool cached_ref_exact_first = false;
     std::vector<fk::QwenImage21RefLatent> ref_latents;
     std::vector<fk::Qwen3VisionOutput> vis_outputs;
     std::vector<int> vis_token_counts;
     int total_ref_latent_tokens = 0;
 
-    auto encode_refs_if_needed = [&](const std::vector<std::string>& ref_images, int width, int height, std::string* rerr) -> bool {
+    auto encode_refs_if_needed = [&](const std::vector<std::string>& ref_images, int width, int height, bool exact_first, std::string* rerr) -> bool {
         const int target_area = width * height;
         if (ref_images.empty()) {
             cached_ref_paths.clear();
             cached_ref_area = 0;
+            cached_ref_exact_first = false;
             ref_latents.clear();
             vis_outputs.clear();
             vis_token_counts.clear();
             total_ref_latent_tokens = 0;
             return true;
         }
-        if (ref_images == cached_ref_paths && target_area == cached_ref_area && !ref_latents.empty()) {
+        if (ref_images == cached_ref_paths && target_area == cached_ref_area &&
+            exact_first == cached_ref_exact_first && !ref_latents.empty()) {
             return true;
         }
         unload_dit();
@@ -633,7 +720,13 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
             if (!fk::load_image_rgba(ref_images[ri], sw, sh, raw_rgba, rerr)) {
                 return false;
             }
-            auto [rw, rh] = fk::calculate_qwen21_dimensions(target_area, static_cast<double>(sw) / static_cast<double>(sh));
+            int rw = 0, rh = 0;
+            if (exact_first && ri == 0) {
+                rw = width;
+                rh = height;
+            } else {
+                std::tie(rw, rh) = fk::calculate_qwen21_dimensions(target_area, static_cast<double>(sw) / static_cast<double>(sh));
+            }
             loaded_refs[ri].w = rw;
             loaded_refs[ri].h = rh;
             if (!fk::resize_image_rgba(raw_rgba.data(), sw, sh, rw, rh, loaded_refs[ri].rgba, rerr)) {
@@ -688,6 +781,7 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
 
         cached_ref_paths = ref_images;
         cached_ref_area = target_area;
+        cached_ref_exact_first = exact_first;
         return true;
     };
 
@@ -711,16 +805,33 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
                            int tiled_vae,
                            float lora_scale,
                            const std::vector<std::string>& ref_images,
+                           const std::string& mask_path,
+                           int mask_blur,
                            Q21ReqResult& res) -> bool {
         res = Q21ReqResult{};
         const auto t_all_0 = Clock::now();
         const bool is_i2i = !ref_images.empty();
+        const bool use_inpaint = is_i2i && !mask_path.empty();
         std::string rerr;
 
-        if (!encode_refs_if_needed(ref_images, width, height, &rerr)) {
+        if (!encode_refs_if_needed(ref_images, width, height, use_inpaint, &rerr)) {
             res.error = rerr;
             std::fprintf(stderr, "Error encoding reference images: %s\n", rerr.c_str());
             return false;
+        }
+
+        std::vector<float> inpaint_mask_hw;
+        if (use_inpaint) {
+            if (!load_qwen21_latent_mask(mask_path, width, height, mask_blur, inpaint_mask_hw, &rerr)) {
+                res.error = "Error loading --mask: " + rerr;
+                std::fprintf(stderr, "%s\n", res.error.c_str());
+                return false;
+            }
+            float sum_m = 0.0f;
+            for (float m : inpaint_mask_hw) sum_m += m;
+            std::printf("[Stage 0] Loaded inpaint mask %s (blur=%d, active=%.1f%%)\n",
+                        mask_path.c_str(), mask_blur,
+                        100.0f * (sum_m / static_cast<float>(std::max<size_t>(1, inpaint_mask_hw.size()))));
         }
 
         int drop_prefix = 0;
@@ -856,7 +967,9 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
         fk::QwenImage21DenoiseStats dit_stats{};
         const auto t_dit0 = Clock::now();
         const bool denoise_ok = is_i2i
-            ? dit.denoise_i2i(d_prompt, tokens_out, vlm_img_mask, ref_latents, width, height, h_latents.data(), {}, &dit_stats, &rerr)
+            ? dit.denoise_i2i(d_prompt, tokens_out, vlm_img_mask, ref_latents, width, height, h_latents.data(), {}, &dit_stats, &rerr,
+                              use_inpaint ? ref_latents[0].nchw_f32.data() : nullptr,
+                              use_inpaint ? inpaint_mask_hw.data() : nullptr)
             : dit.denoise_t2i(d_prompt, tokens_out, width, height, h_latents.data(), {}, &dit_stats, &rerr);
         cudaFree(d_prompt);
         if (!denoise_ok) {
@@ -955,7 +1068,8 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
     for (size_t pi = 0; pi < opt.prompts.size(); ++pi) {
         const std::string out_png = indexed_output_path(opt.output_path, pi, opt.prompts.size());
         Q21ReqResult res;
-        if (!run_q21_one(opt.prompts[pi], out_png, opt.width, opt.height, opt.seed + pi, opt.tiled_vae, 1.0f, opt.ref_images, res)) {
+        if (!run_q21_one(opt.prompts[pi], out_png, opt.width, opt.height, opt.seed + pi, opt.tiled_vae, 1.0f,
+                         opt.ref_images, opt.mask_path, opt.mask_blur, res)) {
             return 1;
         }
     }
@@ -1028,6 +1142,10 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
                     req_refs.push_back(rp);
                 }
             }
+            std::string req_mask;
+            int req_mask_blur = opt.mask_blur;
+            req_json.get_string("mask", req_mask);
+            if (req_json.get_int("mask_blur", iv)) req_mask_blur = std::max(0, static_cast<int>(iv));
 
             if (verr.empty() && (width < 64 || height < 64)) {
                 verr = "invalid dimensions (min 64x64)";
@@ -1040,7 +1158,8 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
             height = round_up(height, 32);
 
             Q21ReqResult res;
-            const bool ok = run_q21_one(prompt, out_png, width, height, seed, tiled_vae, lora_scale, req_refs, res);
+            const bool ok = run_q21_one(prompt, out_png, width, height, seed, tiled_vae, lora_scale,
+                                        req_refs, req_mask, req_mask_blur, res);
             std::string reply = "{\"id\":" + id_raw + ",\"ok\":" + (ok ? "true" : "false");
             if (ok) {
                 reply += ",\"out\":\"" + fk::json_escape(out_png) + "\"";

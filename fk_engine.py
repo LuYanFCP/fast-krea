@@ -445,6 +445,8 @@ class EngineManager:
         model_dir: str = "",
         qwen21_dir: str = "",
         ref_images: Optional[List[str]] = None,
+        mask_path: str = "",
+        mask_blur: int = 1,
         loras: Optional[List[Tuple[str, float]]] = None,
         lora_mode: str = "merge",
         lora_scale: float = 1.0,
@@ -486,6 +488,9 @@ class EngineManager:
         refs = [str(r) for r in (ref_images or []) if r]
         for idx, rp in enumerate(refs[:4], start=1):
             request[f"ref_image_{idx}"] = rp
+        if mask_path:
+            request["mask"] = str(mask_path)
+            request["mask_blur"] = int(mask_blur)
 
         def _run_qwen21_oneshot() -> Dict[str, Any]:
             argv = [
@@ -499,6 +504,8 @@ class EngineManager:
             ] + launch.argv()[2:]  # skip redundant ["--model", "qwen21"]
             for ref in refs:
                 argv += ["--ref-image", ref]
+            if mask_path:
+                argv += ["--mask", str(mask_path), "--mask-blur", str(int(mask_blur))]
             if tiled_vae == 1:
                 argv.append("--tiled-vae")
             elif tiled_vae == 0:

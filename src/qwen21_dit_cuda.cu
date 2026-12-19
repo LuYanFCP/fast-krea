@@ -306,6 +306,26 @@ __global__ void q21_euler_step_f32_kernel(
     lat_f32[i] += dt * __bfloat162float(vpred_bf16[i]);
 }
 
+// Flow-matching latent inpainting blend:
+//   lat[p, c] = m * lat[p, c] + (1 - m) * ((1 - sigma_next) * z0[p, c] + sigma_next * noise[p, c])
+// where m = mask[p] in [0, 1] (1 = regenerate, 0 = preserve original image latent).
+__global__ void q21_inpaint_blend_f32_kernel(
+    float* __restrict__ lat_f32,
+    const float* __restrict__ z0_f32,
+    const float* __restrict__ noise_f32,
+    const float* __restrict__ mask_hw,
+    int L_img,
+    int C,
+    float sigma_next) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(L_img) * static_cast<size_t>(C);
+    if (idx >= total) return;
+    const int p = static_cast<int>(idx / static_cast<size_t>(C));
+    const float m = mask_hw[p];
+    const float z_known = (1.0f - sigma_next) * z0_f32[idx] + sigma_next * noise_f32[idx];
+    lat_f32[idx] = m * lat_f32[idx] + (1.0f - m) * z_known;
+}
+
 // Build host 3-axis RoPE cos/sin tables [L_total, 64] FP32 (axes_dims = {16, 56, 56}, theta = 10000).
 void build_q21_rope_tables_host(
     const QwenImage21RopeIds& ids,
@@ -1197,7 +1217,9 @@ bool QwenImage21DitEngine::denoise_i2i(
     float* h_latents_nchw_f32,
     const std::vector<float>& custom_sigmas,
     QwenImage21DenoiseStats* stats_out,
-    std::string* err_out) {
+    std::string* err_out,
+    const float* inpaint_init_nchw_f32,
+    const float* inpaint_mask_hw_f32) {
     if (!loaded_) {
         if (err_out) *err_out = "QwenImage21DitEngine is not loaded";
         return false;
@@ -1273,6 +1295,43 @@ bool QwenImage21DitEngine::denoise_i2i(
                                     cudaMemcpyHostToDevice, compute_stream_),
                     "upload initial latents", err_out)) {
         return false;
+    }
+
+    // Optional latent inpainting buffers (z0, initial noise, [h_lat * w_lat] mask in [0, 1])
+    const bool use_inpaint = (inpaint_init_nchw_f32 != nullptr && inpaint_mask_hw_f32 != nullptr);
+    float* d_inpaint_z0 = nullptr;
+    float* d_inpaint_noise = nullptr;
+    float* d_inpaint_mask = nullptr;
+    auto free_inpaint = [&]() {
+        if (d_inpaint_z0) { cudaFree(d_inpaint_z0); d_inpaint_z0 = nullptr; }
+        if (d_inpaint_noise) { cudaFree(d_inpaint_noise); d_inpaint_noise = nullptr; }
+        if (d_inpaint_mask) { cudaFree(d_inpaint_mask); d_inpaint_mask = nullptr; }
+    };
+    if (use_inpaint) {
+        std::vector<float> h_z0_packed(static_cast<size_t>(L_img) * C);
+        for (int p = 0; p < L_img; ++p) {
+            for (int c = 0; c < C; ++c) {
+                h_z0_packed[static_cast<size_t>(p) * C + c] =
+                    inpaint_init_nchw_f32[static_cast<size_t>(c) * L_img + p];
+            }
+        }
+        const size_t lat_bytes = h_z0_packed.size() * sizeof(float);
+        const size_t mask_bytes = static_cast<size_t>(L_img) * sizeof(float);
+        if (!check_cuda(cudaMalloc(&d_inpaint_z0, lat_bytes), "inpaint malloc z0", err_out) ||
+            !check_cuda(cudaMalloc(&d_inpaint_noise, lat_bytes), "inpaint malloc noise", err_out) ||
+            !check_cuda(cudaMalloc(&d_inpaint_mask, mask_bytes), "inpaint malloc mask", err_out) ||
+            !check_cuda(cudaMemcpyAsync(d_inpaint_z0, h_z0_packed.data(), lat_bytes,
+                                        cudaMemcpyHostToDevice, compute_stream_),
+                        "inpaint upload z0", err_out) ||
+            !check_cuda(cudaMemcpyAsync(d_inpaint_noise, h_lat_packed.data(), lat_bytes,
+                                        cudaMemcpyHostToDevice, compute_stream_),
+                        "inpaint upload noise", err_out) ||
+            !check_cuda(cudaMemcpyAsync(d_inpaint_mask, inpaint_mask_hw_f32, mask_bytes,
+                                        cudaMemcpyHostToDevice, compute_stream_),
+                        "inpaint upload mask", err_out)) {
+            free_inpaint();
+            return false;
+        }
     }
 
     // 3. Precompute 3-axis RoPE cos/sin [L_tot, 64] once
@@ -1511,6 +1570,10 @@ bool QwenImage21DitEngine::denoise_i2i(
         const float dt = sigma_next - sigma_curr;
         q21_euler_step_f32_kernel<<<static_cast<int>((lat_elems + 255ULL) / 256ULL), 256, 0, compute_stream_>>>(
             d_lat_f32_, d_vpred_bf16_, dt, lat_elems);
+        if (use_inpaint) {
+            q21_inpaint_blend_f32_kernel<<<static_cast<int>((lat_elems + 255ULL) / 256ULL), 256, 0, compute_stream_>>>(
+                d_lat_f32_, d_inpaint_z0, d_inpaint_noise, d_inpaint_mask, L_img, C, sigma_next);
+        }
 
         if (!check_cuda(cudaStreamSynchronize(compute_stream_), "QwenImage21DitEngine step sync", err_out)) {
             return false;
@@ -1527,8 +1590,10 @@ bool QwenImage21DitEngine::denoise_i2i(
     if (!check_cuda(cudaMemcpy(h_lat_packed.data(), d_lat_f32_,
                                h_lat_packed.size() * sizeof(float), cudaMemcpyDeviceToHost),
                     "download denoised latents", err_out)) {
+        free_inpaint();
         return false;
     }
+    free_inpaint();
     for (int p = 0; p < L_img; ++p) {
         for (int c = 0; c < C; ++c) {
             h_latents_nchw_f32[static_cast<size_t>(c) * L_img + p] = h_lat_packed[static_cast<size_t>(p) * C + c];

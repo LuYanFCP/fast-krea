@@ -133,6 +133,22 @@ def save_image_tensor(image_tensor: Any, path: str) -> str:
     return path
 
 
+def save_mask_tensor(mask_tensor: Any, path: str) -> str:
+    """ComfyUI MASK tensor [B, H, W] or [H, W] float32 in [0, 1] -> grayscale PNG file."""
+    import numpy as np
+    from PIL import Image
+
+    arr = mask_tensor
+    if hasattr(arr, "detach"):
+        arr = arr.detach().cpu().numpy()
+    arr = np.asarray(arr, dtype=np.float32)
+    while arr.ndim > 2:
+        arr = arr[0]
+    u8 = np.clip(arr * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+    Image.fromarray(u8, mode="L").save(path, format="PNG")
+    return path
+
+
 def default_qwen21_dir() -> str:
     return "qwen_image_2.1_turbo"
 
@@ -430,6 +446,8 @@ class FastQwen21Sampler:
                 "ref_image_2": ("IMAGE",),
                 "ref_image_3": ("IMAGE",),
                 "ref_image_4": ("IMAGE",),
+                "mask": ("MASK",),
+                "mask_blur": ("INT", {"default": 1, "min": 0, "max": 8, "step": 1}),
             },
         }
 
@@ -457,6 +475,8 @@ class FastQwen21Sampler:
         ref_image_2=None,
         ref_image_3=None,
         ref_image_4=None,
+        mask=None,
+        mask_blur=1,
     ):
         if not str(prompt).strip():
             raise FastKreaError("prompt is empty")
@@ -478,12 +498,16 @@ class FastQwen21Sampler:
         out_path = str(out_dir / filename)
 
         ref_paths: List[str] = []
+        mask_path = ""
         try:
             for idx, ref_img in enumerate((ref_image_1, ref_image_2, ref_image_3, ref_image_4), start=1):
                 if ref_img is not None:
                     ref_path = str(out_dir / f"fast_qwen21_ref{idx}_{run_tag}.png")
                     save_image_tensor(ref_img, ref_path)
                     ref_paths.append(ref_path)
+            if mask is not None and ref_paths:
+                mask_path = str(out_dir / f"fast_qwen21_mask_{run_tag}.png")
+                save_mask_tensor(mask, mask_path)
 
             lora_list: List[Tuple[str, float]] = []
             eff_scale = float(lora_scale)
@@ -504,6 +528,8 @@ class FastQwen21Sampler:
                 seed=int(seed),
                 qwen21_dir=str(Path(qdir).resolve()),
                 ref_images=ref_paths,
+                mask_path=mask_path,
+                mask_blur=int(mask_blur),
                 loras=lora_list,
                 lora_mode=str(lora_mode),
                 lora_scale=eff_scale if is_side else 1.0,
@@ -516,10 +542,10 @@ class FastQwen21Sampler:
             elapsed = time.time() - t0
             log(
                 f"Qwen-Image-2.1 ({reply.get('mode', 'qwen21')}) generated "
-                f"{width}x{height} in {elapsed:.2f}s (refs={len(ref_paths)}, loras={len(lora_list)})"
+                f"{width}x{height} in {elapsed:.2f}s (refs={len(ref_paths)}, mask={bool(mask_path)}, loras={len(lora_list)})"
             )
         finally:
-            for p in ref_paths:
+            for p in ref_paths + ([mask_path] if mask_path else []):
                 try:
                     os.remove(p)
                 except OSError:

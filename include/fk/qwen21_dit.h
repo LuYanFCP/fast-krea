@@ -280,7 +280,9 @@ public:
         float* h_latents_nchw_f32,
         const std::vector<float>& custom_sigmas = {},
         QwenImage21DenoiseStats* stats_out = nullptr,
-        std::string* err_out = nullptr);
+        std::string* err_out = nullptr,
+        const float* inpaint_init_nchw_f32 = nullptr,
+        const float* inpaint_mask_hw_f32 = nullptr);
 
 private:
     struct BlockLayout {
