@@ -184,6 +184,7 @@ struct SampleConfig {
     float guidance_scale = 0.0f; // 0.0 = no CFG; > 0.0 = v_cond + guidance_scale * (v_cond - v_uncond)
     float mu = -1.0f;            // < 0 = auto (1.15 for steps <= 12, dynamic mu for steps > 12)
     float lora_scale = 1.0f;     // runtime multiplier for LoraMode::Side branches (per-request strength)
+    float denoise = 1.0f;        // Img2Img denoise strength in [0, 1]; < 1 truncates the FlowMatch schedule
 };
 
 struct SampleTimings {

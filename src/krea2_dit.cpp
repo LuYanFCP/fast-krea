@@ -2977,13 +2977,21 @@ bool Krea2DitEngine::sample(
         dts[s] = sigmas[s + 1] - sigmas[s];
     }
 
+    int start_step = 0;
+    if (cfg.denoise < 0.9999f) {
+        const float d = std::clamp(cfg.denoise, 0.0f, 1.0f);
+        const int eff_steps = std::clamp(static_cast<int>(std::lround(cfg.num_steps * d)), 1, cfg.num_steps);
+        start_step = cfg.num_steps - eff_steps;
+    }
+    const int run_steps = cfg.num_steps - start_step;
+
     // Automatically disable CUDA Graph capture when streaming blocks across multi-stream events
     const bool effective_use_graph = cfg.use_cuda_graph && is_all_resident();
 
     std::vector<std::pair<cudaEvent_t, cudaEvent_t>> dma_events;
     const bool record_dma = (timings_out != nullptr) && (num_streamed_blocks() > 0);
     if (record_dma) {
-        const size_t passes = static_cast<size_t>(cfg.num_steps) * (use_cfg ? 2ULL : 1ULL);
+        const size_t passes = static_cast<size_t>(run_steps) * (use_cfg ? 2ULL : 1ULL);
         dma_events.reserve(passes * static_cast<size_t>(num_streamed_blocks()));
     }
     auto* dma_events_ptr = record_dma ? &dma_events : nullptr;
@@ -3033,16 +3041,16 @@ bool Krea2DitEngine::sample(
 
     cudaEventRecord(ev_all0, stream);
 
-    for (int s = 0; s < cfg.num_steps; ++s) {
+    for (int s = start_step; s < cfg.num_steps; ++s) {
         cudaMemcpyAsync(ws_cond.d_t,  &sigmas[s], sizeof(float), cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(ws_cond.d_dt, &dts[s],    sizeof(float), cudaMemcpyHostToDevice, stream);
 
-        if (s == 0 || !effective_use_graph) {
+        if (s == start_step || !effective_use_graph) {
             if (!emit_full_step(s)) {
                 ok = false;
                 break;
             }
-            if (s == 0) cudaEventRecord(ev_s0_end, stream);
+            if (s == start_step) cudaEventRecord(ev_s0_end, stream);
         } else {
             if (!graph_ready) {
                 cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
@@ -3090,16 +3098,16 @@ bool Krea2DitEngine::sample(
             float total_ms = 0.0f, s0_ms = 0.0f, gr_ms = 0.0f;
             cudaEventElapsedTime(&total_ms, ev_all0, ev_all1);
             cudaEventElapsedTime(&s0_ms, ev_all0, ev_s0_end);
-            timings_out->num_steps = cfg.num_steps;
+            timings_out->num_steps = run_steps;
             timings_out->step0_ms = s0_ms;
             timings_out->total_steps_ms = total_ms;
-            timings_out->avg_step_ms = total_ms / std::max(1, cfg.num_steps);
-            if (graph_ready && cfg.num_steps > 1) {
+            timings_out->avg_step_ms = total_ms / std::max(1, run_steps);
+            if (graph_ready && run_steps > 1) {
                 cudaEventElapsedTime(&gr_ms, ev_graph0, ev_all1);
-                timings_out->graph_step_ms = gr_ms / static_cast<double>(cfg.num_steps - 1);
-            } else if (cfg.num_steps > 1) {
+                timings_out->graph_step_ms = gr_ms / static_cast<double>(run_steps - 1);
+            } else if (run_steps > 1) {
                 timings_out->graph_step_ms = std::max(0.0, static_cast<double>(total_ms - s0_ms)) /
-                                             static_cast<double>(cfg.num_steps - 1);
+                                             static_cast<double>(run_steps - 1);
             } else {
                 timings_out->graph_step_ms = timings_out->avg_step_ms;
             }
@@ -3109,7 +3117,7 @@ bool Krea2DitEngine::sample(
             timings_out->num_streamed_blocks = num_streamed_blocks();
             timings_out->pinned_host_bytes = pinned_host_bytes();
 
-            const size_t passes = static_cast<size_t>(cfg.num_steps) * (use_cfg ? 2ULL : 1ULL);
+            const size_t passes = static_cast<size_t>(run_steps) * (use_cfg ? 2ULL : 1ULL);
             timings_out->streamed_h2d_bytes =
                 passes * static_cast<size_t>(num_streamed_blocks()) * block_blob_layout_.total_bytes;
 

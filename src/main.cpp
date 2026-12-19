@@ -64,6 +64,8 @@ struct CliOptions {
     std::vector<std::string> ref_images; // --ref-image <path> (repeatable for --model qwen21 I2I)
     std::string mask_path;               // --mask <path> (white=inpaint, black=preserve for --model qwen21)
     int mask_blur = 1;                   // --mask-blur <int> (latent-space box-blur feather radius)
+    std::string init_image_path;         // --init-image <path> (Krea-2 Img2Img initial image)
+    float denoise = 1.0f;                // --denoise <float> (Krea-2 Img2Img denoise strength in [0, 1])
     std::string neg_prompt;
     std::string output_path = "output.png";
     std::string model_dir = "models";
@@ -238,6 +240,8 @@ struct GenRequest {
     bool use_fp8_attn = false;
     int tiled_vae = -1;
     float lora_scale = 1.0f; // runtime multiplier for --lora-mode side
+    std::string init_image_path;
+    float denoise = 1.0f;
 };
 
 struct GenResult {
@@ -298,6 +302,8 @@ void print_usage(const char* argv0) {
         "  --ref-image <path>            Reference image for Qwen-Image-2.1 I2I editing (repeatable)\n"
         "  --mask <path>                 Inpainting mask PNG (white=regenerate, black=keep) for qwen21\n"
         "  --mask-blur <int>             Latent-space mask feather radius in patches (default: 1)\n"
+        "  --init-image <path>           Initial image for Krea-2 Img2Img (encoded via Qwen-Image VAE)\n"
+        "  --denoise <float>             Img2Img denoise strength in [0.0, 1.0] (default: 1.0)\n"
         "  --dit <path>                  Override DiT safetensors path (NVFP4 / FP8_E4M3 / BF16)\n"
         "  --lora <path>[:<strength>]    Stack LoRA safetensors (repeatable; default strength=1.0)\n"
         "  --lora-mode <side|merge>      side = runtime BF16 branch, quantized weights stay bit-exact (default)\n"
@@ -418,6 +424,14 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             const char* v = need(a.c_str());
             if (!v) return false;
             opt.mask_blur = std::max(0, std::atoi(v));
+        } else if (a == "--init-image") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            opt.init_image_path = v;
+        } else if (a == "--denoise") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            opt.denoise = std::clamp(std::strtof(v, nullptr), 0.0f, 1.0f);
         } else if (a == "--dit") {
             const char* v = need(a.c_str());
             if (!v) return false;
@@ -1560,56 +1574,136 @@ int main(int argc, char** argv) {
         // Init seeded Gaussian noise latent [16, H_lat, W_lat]
         std::vector<float> h_latent;
         generate_gaussian_latent(h_latent, 16, H_lat, W_lat, req.seed);
-        float* d_latent = nullptr;
-        if (cudaMalloc(&d_latent, latent_numel * sizeof(float)) != cudaSuccess) {
-            if (free_uncond_after && d_uncond_ctx) cudaFree(d_uncond_ctx);
-            cudaFree(d_ctx);
-            return fail("cudaMalloc failed for latent");
-        }
-        cudaMemcpyAsync(d_latent, h_latent.data(), latent_numel * sizeof(float), cudaMemcpyHostToDevice, stream);
 
-        fk::SampleConfig scfg{};
-        scfg.num_steps = req.steps;
-        scfg.fp4_mode = req.fp4_mode;
-        scfg.use_cuda_graph = req.use_cuda_graph;
-        scfg.use_fp8_attn = req.use_fp8_attn;
-        scfg.guidance_scale = req.cfg_scale;
-        scfg.mu = req.mu;
-        scfg.lora_scale = req.lora_scale;
-        dit.set_lora_scale(req.lora_scale);
-
+        const bool has_init_img = !req.init_image_path.empty();
+        const float req_denoise = std::clamp(req.denoise, 0.0f, 1.0f);
+        double dit_ms = 0.0;
+        double enc_ms = 0.0;
         fk::SampleTimings dit_timings{};
-        auto t_dit0 = Clock::now();
-        if (!dit.sample(
-                d_latent,
-                d_ctx,
-                L_out,
-                H_lat,
-                W_lat,
-                scfg,
-                use_cfg ? d_uncond_ctx : nullptr,
-                use_cfg ? cached_L_neg_out : 0,
-                &dit_timings,
-                stream,
-                &err)) {
-            cudaFree(d_latent);
-            if (free_uncond_after && d_uncond_ctx) cudaFree(d_uncond_ctx);
+
+        if (has_init_img && req_denoise < 0.9999f) {
+            std::vector<uint8_t> init_rgba;
+            int iw = 0, ih = 0;
+            if (!fk::load_image_rgba(req.init_image_path, iw, ih, init_rgba, &err)) {
+                if (free_uncond_after && d_uncond_ctx) cudaFree(d_uncond_ctx);
+                cudaFree(d_ctx);
+                return fail("Failed to load --init-image: " + err);
+            }
+            if (iw != req.width || ih != req.height) {
+                std::vector<uint8_t> resized;
+                if (!fk::resize_image_rgba(init_rgba.data(), iw, ih, req.width, req.height, resized, &err)) {
+                    if (free_uncond_after && d_uncond_ctx) cudaFree(d_uncond_ctx);
+                    cudaFree(d_ctx);
+                    return fail("Failed to resize --init-image: " + err);
+                }
+                init_rgba.swap(resized);
+            }
+            std::vector<uint8_t> init_rgb;
+            fk::flatten_rgba_over_white_rgb(init_rgba.data(), req.width, req.height, init_rgb);
+
+            // Encode init image via QwenImageVaeEncoder (loaded on demand and unloaded before DiT sampling)
+            auto t_enc0 = Clock::now();
+            fk::QwenImageVaeEncoder vae_enc;
+            fk::QwenVaeEncodeStats enc_stats{};
+            std::vector<float> z_init;
+            const bool enc_loaded = vae_enc.load(opt.vae_path, &err);
+            bool enc_ok = false;
+            if (enc_loaded) {
+                enc_ok = vae_enc.encode_rgb_u8(
+                    init_rgb.data(), req.height, req.width, z_init, /*apply_norm=*/true, &enc_stats, &err);
+                vae_enc.unload();
+            }
+            enc_ms = elapsed_ms(t_enc0, Clock::now());
+            if (!enc_ok || z_init.size() != latent_numel) {
+                if (free_uncond_after && d_uncond_ctx) cudaFree(d_uncond_ctx);
+                cudaFree(d_ctx);
+                return fail("VAE encode failed: " + (err.empty() ? "latent size mismatch" : err));
+            }
+            std::printf("[Img2Img] VAE encode %dx%d -> [16,%d,%d] in %.1f ms (denoise=%.3f)\n",
+                        req.width, req.height, H_lat, W_lat, enc_ms, req_denoise);
+            std::fflush(stdout);
+
+            if (req_denoise <= 0.0001f) {
+                h_latent.swap(z_init);
+                if (free_uncond_after && d_uncond_ctx) {
+                    cudaFree(d_uncond_ctx);
+                    d_uncond_ctx = nullptr;
+                }
+                cudaFree(d_ctx);
+                d_ctx = nullptr;
+            } else {
+                const int L_img = (H_lat / 2) * (W_lat / 2);
+                float eff_mu = 1.15f;
+                if (req.mu >= 0.0f) eff_mu = req.mu;
+                else if (req.steps > 12) eff_mu = fk::compute_dynamic_mu(L_img);
+                fk::FlowMatchEulerScheduler sched(eff_mu);
+                const std::vector<float> sigmas = sched.build_sigmas(req.steps);
+                const int eff_steps = std::clamp(static_cast<int>(std::lround(req.steps * req_denoise)), 1, req.steps);
+                const int start_step = req.steps - eff_steps;
+                const float sigma_start = sigmas[static_cast<size_t>(start_step)];
+                const float one_minus_sigma = 1.0f - sigma_start;
+                for (size_t i = 0; i < latent_numel; ++i) {
+                    h_latent[i] = one_minus_sigma * z_init[i] + sigma_start * h_latent[i];
+                }
+                std::printf("[Img2Img] start_step=%d/%d (eff_steps=%d, sigma=%.4f, mu=%.3f)\n",
+                            start_step, req.steps, eff_steps, sigma_start, eff_mu);
+                std::fflush(stdout);
+            }
+        }
+
+        if (!(has_init_img && req_denoise <= 0.0001f)) {
+            float* d_latent = nullptr;
+            if (cudaMalloc(&d_latent, latent_numel * sizeof(float)) != cudaSuccess) {
+                if (free_uncond_after && d_uncond_ctx) cudaFree(d_uncond_ctx);
+                cudaFree(d_ctx);
+                return fail("cudaMalloc failed for latent");
+            }
+            cudaMemcpyAsync(d_latent, h_latent.data(), latent_numel * sizeof(float), cudaMemcpyHostToDevice, stream);
+
+            fk::SampleConfig scfg{};
+            scfg.num_steps = req.steps;
+            scfg.fp4_mode = req.fp4_mode;
+            scfg.use_cuda_graph = req.use_cuda_graph;
+            scfg.use_fp8_attn = req.use_fp8_attn;
+            scfg.guidance_scale = req.cfg_scale;
+            scfg.mu = req.mu;
+            scfg.lora_scale = req.lora_scale;
+            scfg.denoise = has_init_img ? req_denoise : 1.0f;
+            dit.set_lora_scale(req.lora_scale);
+
+            auto t_dit0 = Clock::now();
+            if (!dit.sample(
+                    d_latent,
+                    d_ctx,
+                    L_out,
+                    H_lat,
+                    W_lat,
+                    scfg,
+                    use_cfg ? d_uncond_ctx : nullptr,
+                    use_cfg ? cached_L_neg_out : 0,
+                    &dit_timings,
+                    stream,
+                    &err)) {
+                cudaFree(d_latent);
+                if (free_uncond_after && d_uncond_ctx) cudaFree(d_uncond_ctx);
+                cudaFree(d_ctx);
+                return fail("DiT sampling failed: " + err);
+            }
+            cudaStreamSynchronize(stream);
+            dit_ms = elapsed_ms(t_dit0, Clock::now());
+
+            if (free_uncond_after && d_uncond_ctx) {
+                cudaFree(d_uncond_ctx);
+                d_uncond_ctx = nullptr;
+            }
             cudaFree(d_ctx);
-            return fail("DiT sampling failed: " + err);
-        }
-        cudaStreamSynchronize(stream);
-        double dit_ms = elapsed_ms(t_dit0, Clock::now());
+            d_ctx = nullptr;
 
-        if (free_uncond_after && d_uncond_ctx) {
-            cudaFree(d_uncond_ctx);
-            d_uncond_ctx = nullptr;
+            cudaMemcpy(h_latent.data(), d_latent, latent_numel * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaFree(d_latent);
+            d_latent = nullptr;
         }
-        cudaFree(d_ctx);
-        d_ctx = nullptr;
-
-        cudaMemcpy(h_latent.data(), d_latent, latent_numel * sizeof(float), cudaMemcpyDeviceToHost);
-        cudaFree(d_latent);
-        d_latent = nullptr;
+        (void)enc_ms;
 
         // Quick latent health check
         double sum = 0.0, sum2 = 0.0;
@@ -1740,6 +1834,8 @@ int main(int argc, char** argv) {
         req.use_fp8_attn = opt.use_fp8_attn;
         req.tiled_vae = opt.tiled_vae;
         req.lora_scale = 1.0f;
+        req.init_image_path = opt.init_image_path;
+        req.denoise = opt.denoise;
         return req;
     };
 
@@ -1833,6 +1929,8 @@ int main(int argc, char** argv) {
                 if (req_json.get_bool("tiled_vae", bv)) req.tiled_vae = bv ? 1 : 0;
                 double dv = 0.0;
                 if (req_json.get_double("lora_scale", dv)) req.lora_scale = static_cast<float>(dv);
+                if (req_json.get_double("denoise", dv)) req.denoise = std::clamp(static_cast<float>(dv), 0.0f, 1.0f);
+                req_json.get_string("init_image", req.init_image_path);
                 if (req_json.get_double("cfg", dv)) req.cfg_scale = static_cast<float>(dv);
                 if (req_json.get_double("mu", dv)) req.mu = static_cast<float>(dv);
                 if (req_json.get_bool("fp8_attn", bv)) req.use_fp8_attn = bv;

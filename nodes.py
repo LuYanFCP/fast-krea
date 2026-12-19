@@ -350,6 +350,8 @@ class FastKreaSampler:
             },
             "optional": {
                 "negative_prompt": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": True}),
+                "init_image": ("IMAGE",),
+                "denoise": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
                 "lora_scale": ("FLOAT", {"default": 1.0, "min": -2.0, "max": 2.0, "step": 0.05}),
                 "free_comfy_vram": ("BOOLEAN", {"default": True}),
                 "unload_after": ("BOOLEAN", {"default": False}),
@@ -362,8 +364,8 @@ class FastKreaSampler:
     CATEGORY = CATEGORY_KREA2
 
     def generate(self, engine, prompt, width, height, steps, seed, cfg, mu, fp4_mode,
-                 attention, cuda_graph, tiled_vae, negative_prompt="", lora_scale=1.0,
-                 free_comfy_vram=True, unload_after=False):
+                 attention, cuda_graph, tiled_vae, negative_prompt="", init_image=None,
+                 denoise=1.0, lora_scale=1.0, free_comfy_vram=True, unload_after=False):
         engine = engine_from_input(engine)
         if not str(prompt).strip():
             raise FastKreaError("prompt is empty")
@@ -373,34 +375,50 @@ class FastKreaSampler:
 
         out_dir = temp_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
-        filename = f"fast_krea_{uuid.uuid4().hex[:12]}.png"
+        run_tag = uuid.uuid4().hex[:12]
+        filename = f"fast_krea_{run_tag}.png"
         out_path = str(out_dir / filename)
 
-        request = {
-            "prompt": str(prompt),
-            "neg_prompt": str(negative_prompt or ""),
-            "out": out_path,
-            "width": int(width),
-            "height": int(height),
-            "steps": int(steps),
-            "seed": int(seed),
-            "cfg": float(cfg),
-            "mu": float(mu),
-            "fp4_mode": str(fp4_mode),
-            "fp8_attn": attention == "fp8",
-            "cuda_graph": bool(cuda_graph),
-            "tiled_vae": {"auto": -1, "on": 1, "off": 0}[tiled_vae],
-            "lora_scale": float(lora_scale),
-        }
+        init_path = ""
+        try:
+            if init_image is not None:
+                init_path = str(out_dir / f"fast_krea_init_{run_tag}.png")
+                save_image_tensor(init_image, init_path)
 
-        t0 = time.time()
-        reply = ENGINE.generate(
-            engine["launch"],
-            request,
-            exe_hint=engine.get("executable", ""),
-            on_progress=make_progress_callback(int(steps)),
-        )
-        elapsed = time.time() - t0
+            request = {
+                "prompt": str(prompt),
+                "neg_prompt": str(negative_prompt or ""),
+                "out": out_path,
+                "width": int(width),
+                "height": int(height),
+                "steps": int(steps),
+                "seed": int(seed),
+                "cfg": float(cfg),
+                "mu": float(mu),
+                "fp4_mode": str(fp4_mode),
+                "fp8_attn": attention == "fp8",
+                "cuda_graph": bool(cuda_graph),
+                "tiled_vae": {"auto": -1, "on": 1, "off": 0}[tiled_vae],
+                "lora_scale": float(lora_scale),
+                "denoise": float(denoise),
+            }
+            if init_path:
+                request["init_image"] = init_path
+
+            t0 = time.time()
+            reply = ENGINE.generate(
+                engine["launch"],
+                request,
+                exe_hint=engine.get("executable", ""),
+                on_progress=make_progress_callback(int(steps)),
+            )
+            elapsed = time.time() - t0
+        finally:
+            if init_path:
+                try:
+                    os.remove(init_path)
+                except OSError:
+                    pass
         timings = reply.get("timings_ms", {})
         log(
             f"generated {reply.get('width', width)}x{reply.get('height', height)} in {elapsed:.2f}s "

@@ -79,6 +79,7 @@ add_library(fast_krea_core STATIC
     src/qwen3_encoder.cu
     src/qwen3_vision.cu
     src/qwen_vae.cu
+    src/qwen_vae_enc.cu
     src/qwen21_vae.cu
     src/image_io.cpp
     src/png_writer.cpp

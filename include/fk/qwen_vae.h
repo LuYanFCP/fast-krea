@@ -106,4 +106,41 @@ private:
     Impl* impl_ = nullptr;
 };
 
+struct QwenVaeEncodeStats {
+    float total_ms = 0.0f;
+    size_t weight_vram_bytes = 0;
+};
+
+// Standalone C++/CUDA VAE Encoder for Qwen-Image (AutoencoderKLQwenImage / WanVAE, T=1).
+// Encodes RGB uint8 [H, W, 3] -> normalized deterministic latent mu [16, H/8, W/8] FP32 NCHW.
+class QwenImageVaeEncoder {
+public:
+    static constexpr int kLatentChannels = 16;
+    static constexpr int kSpatialScale = 8;
+
+    QwenImageVaeEncoder();
+    ~QwenImageVaeEncoder();
+
+    QwenImageVaeEncoder(const QwenImageVaeEncoder&) = delete;
+    QwenImageVaeEncoder& operator=(const QwenImageVaeEncoder&) = delete;
+
+    bool load(const std::string& safetensors_path, std::string* err_out = nullptr);
+    void unload() noexcept;
+    bool is_loaded() const noexcept;
+    size_t weight_vram_bytes() const noexcept;
+
+    bool encode_rgb_u8(
+        const uint8_t* rgb_nhwc,
+        int width,
+        int height,
+        std::vector<float>& latent_nchw_out,
+        bool apply_norm = true,
+        QwenVaeEncodeStats* stats_out = nullptr,
+        std::string* err_out = nullptr);
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
 } // namespace fk
