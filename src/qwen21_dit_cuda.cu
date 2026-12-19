@@ -724,13 +724,15 @@ bool QwenImage21DitEngine::apply_lora_branches(
     cudaStream_t stream,
     std::string* err_out) {
     if (branches.empty()) return true;
+    const float eff_mult = lora_scale_;
+    if (eff_mult == 0.0f) return true;
     for (const Q21LoraBranch& br : branches) {
         if (!cublas_.gemm_bf16(seq_m, br.rank, br.in_features, d_x, br.d_a, d_lora_scratch_,
                                1.0f, 0.0f, nullptr, stream, err_out)) {
             return false;
         }
         if (!cublas_.gemm_bf16(seq_m, br.out_features, br.rank, d_lora_scratch_, br.d_b, d_y,
-                               br.scale, 1.0f, nullptr, stream, err_out)) {
+                               br.scale * eff_mult, 1.0f, nullptr, stream, err_out)) {
             return false;
         }
     }
@@ -1416,6 +1418,9 @@ bool QwenImage21DitEngine::denoise_i2i(
 
         if (!check_cuda(cudaStreamSynchronize(compute_stream_), "QwenImage21DitEngine step sync", err_out)) {
             return false;
+        }
+        if (step_progress_fn_) {
+            step_progress_fn_(step + 1, num_steps, step_progress_user_);
         }
         const auto ts1 = std::chrono::steady_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();

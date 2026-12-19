@@ -238,6 +238,13 @@ public:
     size_t lora_merged_layers() const noexcept { return lora_merged_layers_; }
     size_t lora_side_layers() const noexcept { return lora_side_layers_; }
     size_t lora_vram_bytes() const noexcept { return lora_vram_bytes_; }
+    void set_lora_scale(float s) noexcept { lora_scale_ = s; }
+    float lora_scale() const noexcept { return lora_scale_; }
+    using StepProgressFn = void (*)(int step, int total, void* user);
+    void set_step_progress_callback(StepProgressFn fn, void* user = nullptr) noexcept {
+        step_progress_fn_ = fn;
+        step_progress_user_ = user;
+    }
 
     // Run full T2I flow-matching denoising loop:
     // - d_prompt_embeds_bf16: [text_len, 4096] BF16 on GPU (from Qwen3-VL-8B LastLayerPreNorm)
@@ -408,6 +415,9 @@ private:
     size_t lora_merged_layers_ = 0;
     size_t lora_side_layers_ = 0;
     size_t lora_vram_bytes_ = 0;
+    float lora_scale_ = 1.0f;
+    StepProgressFn step_progress_fn_ = nullptr;
+    void* step_progress_user_ = nullptr;
     double last_load_ms_ = 0.0;
     bool loaded_ = false;
 };

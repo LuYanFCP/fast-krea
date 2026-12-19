@@ -150,6 +150,35 @@ def resolve_qwen21_dir(name: str) -> str:
     return str((Path(default_model_dir()) / p).resolve())
 
 
+def free_comfy_vram() -> None:
+    """Ask ComfyUI to release cached PyTorch models so native CUDA gets maximum VRAM."""
+    try:
+        import comfy.model_management as mm  # type: ignore
+        mm.unload_all_models()
+        mm.soft_empty_cache()
+    except Exception:
+        pass
+
+
+def make_progress_callback(total_steps: int):
+    """Return a step progress callback backed by ComfyUI's ProgressBar when available."""
+    try:
+        from comfy.utils import ProgressBar  # type: ignore
+        pbar = ProgressBar(max(1, int(total_steps)))
+        last = [0]
+
+        def _cb(step: int, total: int) -> None:
+            if total > 0 and pbar.total != total:
+                pbar.total = total
+            if step > last[0]:
+                pbar.update(step - last[0])
+                last[0] = step
+
+        return _cb
+    except Exception:
+        return None
+
+
 def engine_from_input(engine: Any) -> Dict[str, Any]:
     if not isinstance(engine, dict) or "launch" not in engine:
         raise FastKreaError("the 'engine' input must come from a Fast Krea 2 Model Loader node")
@@ -306,6 +335,7 @@ class FastKreaSampler:
             "optional": {
                 "negative_prompt": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": True}),
                 "lora_scale": ("FLOAT", {"default": 1.0, "min": -2.0, "max": 2.0, "step": 0.05}),
+                "free_comfy_vram": ("BOOLEAN", {"default": True}),
                 "unload_after": ("BOOLEAN", {"default": False}),
             },
         }
@@ -316,10 +346,14 @@ class FastKreaSampler:
     CATEGORY = CATEGORY_KREA2
 
     def generate(self, engine, prompt, width, height, steps, seed, cfg, mu, fp4_mode,
-                 attention, cuda_graph, tiled_vae, negative_prompt="", lora_scale=1.0, unload_after=False):
+                 attention, cuda_graph, tiled_vae, negative_prompt="", lora_scale=1.0,
+                 free_comfy_vram=True, unload_after=False):
         engine = engine_from_input(engine)
         if not str(prompt).strip():
             raise FastKreaError("prompt is empty")
+
+        if free_comfy_vram:
+            globals()["free_comfy_vram"]()
 
         out_dir = temp_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -344,7 +378,12 @@ class FastKreaSampler:
         }
 
         t0 = time.time()
-        reply = ENGINE.generate(engine["launch"], request, exe_hint=engine.get("executable", ""))
+        reply = ENGINE.generate(
+            engine["launch"],
+            request,
+            exe_hint=engine.get("executable", ""),
+            on_progress=make_progress_callback(int(steps)),
+        )
         elapsed = time.time() - t0
         timings = reply.get("timings_ms", {})
         log(
@@ -384,6 +423,9 @@ class FastQwen21Sampler:
             },
             "optional": {
                 "loras": ("FK_LORAS",),
+                "lora_mode": (["merge", "side"], {"default": "merge"}),
+                "lora_scale": ("FLOAT", {"default": 1.0, "min": -2.0, "max": 2.0, "step": 0.05}),
+                "free_comfy_vram": ("BOOLEAN", {"default": True}),
                 "ref_image_1": ("IMAGE",),
                 "ref_image_2": ("IMAGE",),
                 "ref_image_3": ("IMAGE",),
@@ -408,6 +450,9 @@ class FastQwen21Sampler:
         prompt_cache,
         executable,
         loras=None,
+        lora_mode="merge",
+        lora_scale=1.0,
+        free_comfy_vram=True,
         ref_image_1=None,
         ref_image_2=None,
         ref_image_3=None,
@@ -415,6 +460,9 @@ class FastQwen21Sampler:
     ):
         if not str(prompt).strip():
             raise FastKreaError("prompt is empty")
+
+        if free_comfy_vram:
+            globals()["free_comfy_vram"]()
 
         qdir = resolve_qwen21_dir(qwen21_dir)
         if not Path(qdir).is_dir():
@@ -438,11 +486,15 @@ class FastQwen21Sampler:
                     ref_paths.append(ref_path)
 
             lora_list: List[Tuple[str, float]] = []
+            eff_scale = float(lora_scale)
+            is_side = (str(lora_mode) == "side")
             for spec in (loras or []):
                 if isinstance(spec, dict) and spec.get("path"):
-                    lora_list.append((str(spec["path"]), float(spec.get("strength", 1.0))))
+                    s = float(spec.get("strength", 1.0))
+                    lora_list.append((str(spec["path"]), s if is_side else s * eff_scale))
                 elif isinstance(spec, (tuple, list)) and len(spec) >= 2 and spec[0]:
-                    lora_list.append((str(spec[0]), float(spec[1])))
+                    s = float(spec[1])
+                    lora_list.append((str(spec[0]), s if is_side else s * eff_scale))
             t0 = time.time()
             reply = ENGINE.generate_qwen21(
                 prompt=str(prompt),
@@ -453,10 +505,13 @@ class FastQwen21Sampler:
                 qwen21_dir=str(Path(qdir).resolve()),
                 ref_images=ref_paths,
                 loras=lora_list,
+                lora_mode=str(lora_mode),
+                lora_scale=eff_scale if is_side else 1.0,
                 max_resident_blocks=int(max_resident_blocks),
                 tiled_vae={"auto": -1, "on": 1, "off": 0}[tiled_vae],
                 prompt_cache=bool(prompt_cache),
                 exe_hint=str(executable).strip(),
+                on_progress=make_progress_callback(8),
             )
             elapsed = time.time() - t0
             log(

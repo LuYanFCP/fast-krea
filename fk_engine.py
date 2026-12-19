@@ -294,7 +294,12 @@ class ServeProcess:
             if msg.get("ok") is False:
                 raise FastKreaError(f"engine reported an error during startup: {msg.get('error')}")
 
-    def request(self, payload: Dict[str, Any], timeout: float = REQUEST_TIMEOUT) -> Dict[str, Any]:
+    def request(
+        self,
+        payload: Dict[str, Any],
+        timeout: float = REQUEST_TIMEOUT,
+        on_progress: Optional[Any] = None,
+    ) -> Dict[str, Any]:
         if not self.alive or self.proc is None or self.proc.stdin is None:
             raise FastKreaError(self._failure_message("engine is not running"))
         self._next_id += 1
@@ -308,6 +313,13 @@ class ServeProcess:
         deadline = time.time() + timeout
         while True:
             msg = self._next_event(deadline)
+            if msg.get("event") == "progress":
+                if on_progress is not None:
+                    try:
+                        on_progress(int(msg.get("step", 0)), int(msg.get("total", 0)))
+                    except Exception:
+                        pass
+                continue
             if msg.get("id") == message["id"]:
                 self.last_used = time.time()
                 return msg
@@ -380,7 +392,8 @@ class EngineManager:
 
     # -- public API --------------------------------------------------------
     def generate(self, launch: LaunchConfig, request: Dict[str, Any],
-                 exe_hint: str = "", allow_oneshot_fallback: bool = True) -> Dict[str, Any]:
+                 exe_hint: str = "", allow_oneshot_fallback: bool = True,
+                 on_progress: Optional[Any] = None) -> Dict[str, Any]:
         exe = find_executable(exe_hint)
         if exe is None:
             raise FastKreaError(
@@ -405,7 +418,7 @@ class EngineManager:
                 self._key = key
 
             try:
-                reply = self._proc.request(request)
+                reply = self._proc.request(request, on_progress=on_progress)
             except FastKreaError as exc:
                 log(f"resident engine request failed: {exc}")
                 self._stop_locked()
@@ -434,12 +447,14 @@ class EngineManager:
         ref_images: Optional[List[str]] = None,
         loras: Optional[List[Tuple[str, float]]] = None,
         lora_mode: str = "merge",
+        lora_scale: float = 1.0,
         max_resident_blocks: int = -1,
         tiled_vae: int = -1,
         prompt_cache: bool = True,
         exe_hint: str = "",
         timeout: float = REQUEST_TIMEOUT,
         allow_oneshot_fallback: bool = True,
+        on_progress: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Run Qwen-Image-2.1-Turbo T2I / multi-ref I2I via a resident ``--serve`` process.
 
@@ -466,6 +481,7 @@ class EngineManager:
             "height": int(height),
             "seed": int(seed),
             "tiled_vae": int(tiled_vae),
+            "lora_scale": float(lora_scale),
         }
         refs = [str(r) for r in (ref_images or []) if r]
         for idx, rp in enumerate(refs[:4], start=1):
@@ -542,7 +558,7 @@ class EngineManager:
 
             t0 = time.time()
             try:
-                reply = self._proc.request(request, timeout=timeout)
+                reply = self._proc.request(request, timeout=timeout, on_progress=on_progress)
             except FastKreaError as exc:
                 log(f"resident Qwen-Image-2.1 request failed: {exc}")
                 self._stop_locked()

@@ -709,6 +709,7 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
                            int height,
                            uint64_t seed,
                            int tiled_vae,
+                           float lora_scale,
                            const std::vector<std::string>& ref_images,
                            Q21ReqResult& res) -> bool {
         res = Q21ReqResult{};
@@ -845,6 +846,13 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
         }
         cudaMemcpy(d_prompt, h_prompt_embeds.data(), emb_bytes, cudaMemcpyHostToDevice);
 
+        dit.set_lora_scale(lora_scale);
+        if (opt.serve) {
+            dit.set_step_progress_callback([](int step, int total, void*) {
+                emit_protocol("{\"event\":\"progress\",\"step\":" + std::to_string(step) +
+                              ",\"total\":" + std::to_string(total) + "}");
+            }, nullptr);
+        }
         fk::QwenImage21DenoiseStats dit_stats{};
         const auto t_dit0 = Clock::now();
         const bool denoise_ok = is_i2i
@@ -947,7 +955,7 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
     for (size_t pi = 0; pi < opt.prompts.size(); ++pi) {
         const std::string out_png = indexed_output_path(opt.output_path, pi, opt.prompts.size());
         Q21ReqResult res;
-        if (!run_q21_one(opt.prompts[pi], out_png, opt.width, opt.height, opt.seed + pi, opt.tiled_vae, opt.ref_images, res)) {
+        if (!run_q21_one(opt.prompts[pi], out_png, opt.width, opt.height, opt.seed + pi, opt.tiled_vae, 1.0f, opt.ref_images, res)) {
             return 1;
         }
     }
@@ -1001,14 +1009,17 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
             int width = opt.width, height = opt.height;
             uint64_t seed = opt.seed;
             int tiled_vae = opt.tiled_vae;
+            float lora_scale = 1.0f;
             long long iv = 0;
             unsigned long long uv = 0;
+            double dv = 0.0;
             bool bv = false;
             if (req_json.get_uint("seed", uv)) seed = static_cast<uint64_t>(uv);
             if (req_json.get_int("width", iv)) width = static_cast<int>(iv);
             if (req_json.get_int("height", iv)) height = static_cast<int>(iv);
             if (req_json.get_int("tiled_vae", iv)) tiled_vae = static_cast<int>(iv);
             if (req_json.get_bool("tiled_vae", bv)) tiled_vae = bv ? 1 : 0;
+            if (req_json.get_double("lora_scale", dv)) lora_scale = static_cast<float>(dv);
 
             std::vector<std::string> req_refs;
             for (int ri = 1; ri <= 4; ++ri) {
@@ -1029,7 +1040,7 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
             height = round_up(height, 32);
 
             Q21ReqResult res;
-            const bool ok = run_q21_one(prompt, out_png, width, height, seed, tiled_vae, req_refs, res);
+            const bool ok = run_q21_one(prompt, out_png, width, height, seed, tiled_vae, lora_scale, req_refs, res);
             std::string reply = "{\"id\":" + id_raw + ",\"ok\":" + (ok ? "true" : "false");
             if (ok) {
                 reply += ",\"out\":\"" + fk::json_escape(out_png) + "\"";
