@@ -432,7 +432,18 @@ QwenImage21DitEngine::~QwenImage21DitEngine() {
     unload();
 }
 
+void QwenImage21DitEngine::destroy_decode_graph() noexcept {
+    if (decode_graph_exec_) {
+        cudaGraphExecDestroy(decode_graph_exec_);
+        decode_graph_exec_ = nullptr;
+    }
+    decode_graph_w_ = 0;
+    decode_graph_h_ = 0;
+    decode_graph_prefix_ = -1;
+}
+
 void QwenImage21DitEngine::unload() noexcept {
+    destroy_decode_graph();
     host_ring_.destroy();
     gpu_streamer_.destroy();
     for (auto& blk_lora : block_loras_) {
@@ -516,6 +527,7 @@ bool QwenImage21DitEngine::ensure_workspace(int text_len, int h_lat, int w_lat, 
         return true;
     }
     if (d_workspace_) {
+        destroy_decode_graph();
         cudaFree(d_workspace_);
         d_workspace_ = nullptr;
         workspace_bytes_ = 0;
@@ -1370,11 +1382,67 @@ bool QwenImage21DitEngine::denoise_i2i(
             pending_ring_slot = host_ring_.enqueue_fill(first_stream);
         }
 
-        for (int i = 0; i < first_stream; ++i) {
-            const uint8_t* blk_ptr = d_resident_blocks_ + static_cast<size_t>(i) * blk_layout_.total_bytes;
-            if (!run_block(blk_ptr, i, d_h_, seq_m, prefix_len, is_prefill, prefix_segments,
-                           d_mod_real, d_mod_zero, step_cos, step_sin, compute_stream_, err_out)) {
-                return false;
+        // Resident blocks (0..first_stream-1):
+        //   - Step 0 (prefill) & Step 1 (warmup) run eagerly so cuBLASLt algo cache & attn scratch are hot.
+        //   - Step 2 captures all resident blocks into a single CUDA Graph (static decode shape & addresses).
+        //   - Steps 2..7 (and subsequent --serve requests with matching shape) replay via cudaGraphLaunch.
+        bool ran_resident = false;
+        if (!is_prefill && first_stream > 0) {
+            const bool graph_matches = (decode_graph_exec_ != nullptr) &&
+                                       (decode_graph_w_ == width) &&
+                                       (decode_graph_h_ == height) &&
+                                       (decode_graph_prefix_ == prefix_len);
+            if (graph_matches) {
+                if (!check_cuda(cudaGraphLaunch(decode_graph_exec_, compute_stream_),
+                                "QwenImage21DitEngine cudaGraphLaunch", err_out)) {
+                    return false;
+                }
+                ran_resident = true;
+            } else if (step >= 2) {
+                destroy_decode_graph();
+                cudaError_t cap_err = cudaStreamBeginCapture(compute_stream_, cudaStreamCaptureModeRelaxed);
+                if (cap_err == cudaSuccess) {
+                    bool cap_ok = true;
+                    for (int i = 0; i < first_stream; ++i) {
+                        const uint8_t* blk_ptr = d_resident_blocks_ + static_cast<size_t>(i) * blk_layout_.total_bytes;
+                        if (!run_block(blk_ptr, i, d_h_, seq_m, prefix_len, false, prefix_segments,
+                                       d_mod_real, nullptr, step_cos, step_sin, compute_stream_, err_out)) {
+                            cap_ok = false;
+                            break;
+                        }
+                    }
+                    cudaGraph_t graph = nullptr;
+                    cudaError_t end_err = cudaStreamEndCapture(compute_stream_, &graph);
+                    if (cap_ok && end_err == cudaSuccess && graph != nullptr) {
+                        cudaGraphExec_t exec = nullptr;
+                        if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess) {
+                            decode_graph_exec_ = exec;
+                            decode_graph_w_ = width;
+                            decode_graph_h_ = height;
+                            decode_graph_prefix_ = prefix_len;
+                            if (!check_cuda(cudaGraphLaunch(decode_graph_exec_, compute_stream_),
+                                            "QwenImage21DitEngine cudaGraphLaunch (initial)", err_out)) {
+                                cudaGraphDestroy(graph);
+                                return false;
+                            }
+                            ran_resident = true;
+                        }
+                    } else {
+                        cudaGetLastError();
+                    }
+                    if (graph) cudaGraphDestroy(graph);
+                } else {
+                    cudaGetLastError();
+                }
+            }
+        }
+        if (!ran_resident) {
+            for (int i = 0; i < first_stream; ++i) {
+                const uint8_t* blk_ptr = d_resident_blocks_ + static_cast<size_t>(i) * blk_layout_.total_bytes;
+                if (!run_block(blk_ptr, i, d_h_, seq_m, prefix_len, is_prefill, prefix_segments,
+                               d_mod_real, d_mod_zero, step_cos, step_sin, compute_stream_, err_out)) {
+                    return false;
+                }
             }
         }
 

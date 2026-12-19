@@ -806,16 +806,16 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
             unload_dit();
             int eff_max_res = opt.max_resident_blocks;
             if (opt.serve && eff_max_res < 0) {
-                // In --serve mode, reserve ~1.3 GiB headroom for Qwen21VaeDecoder (483 MiB weights + workspace)
-                // so DiT stays resident across requests and skips the 5-14 s reload every time.
+                // In --serve mode, reserve ~1.7 GiB headroom for Qwen21VaeDecoder (483 MiB weights + tiled workspace)
+                // + CUDA Graph executable so DiT stays resident with ZERO WDDM shared-memory spill.
                 budget.refresh();
                 constexpr size_t kQ21BlockBytes = 416ULL * 1024ULL * 1024ULL;
-                constexpr size_t kQ21MiscAndVaeReserve = 2600ULL * 1024ULL * 1024ULL;
+                constexpr size_t kQ21MiscAndVaeReserve = 3000ULL * 1024ULL * 1024ULL;
                 const size_t usable = budget.usable_bytes();
                 const int fit = (usable > kQ21MiscAndVaeReserve)
                     ? static_cast<int>((usable - kQ21MiscAndVaeReserve) / kQ21BlockBytes)
                     : 0;
-                eff_max_res = std::clamp(fit, 0, 27);
+                eff_max_res = std::clamp(fit, 0, 26);
             }
             if (!dit.load(opt.dit_path, width, height, total_prefix_tokens,
                           eff_max_res, &rerr, opt.loras, q21_lora_mode)) {

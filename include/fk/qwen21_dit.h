@@ -238,7 +238,12 @@ public:
     size_t lora_merged_layers() const noexcept { return lora_merged_layers_; }
     size_t lora_side_layers() const noexcept { return lora_side_layers_; }
     size_t lora_vram_bytes() const noexcept { return lora_vram_bytes_; }
-    void set_lora_scale(float s) noexcept { lora_scale_ = s; }
+    void set_lora_scale(float s) noexcept {
+        if (lora_scale_ != s) {
+            lora_scale_ = s;
+            destroy_decode_graph();
+        }
+    }
     float lora_scale() const noexcept { return lora_scale_; }
     using StepProgressFn = void (*)(int step, int total, void* user);
     void set_step_progress_callback(StepProgressFn fn, void* user = nullptr) noexcept {
@@ -322,6 +327,7 @@ private:
         std::vector<Q21LoraBranch> mlp_out;
     };
 
+    void destroy_decode_graph() noexcept;
     void pack_block_to_host(int blk_idx, uint8_t* dst) const;
     bool ensure_workspace(int text_len, int h_lat, int w_lat, std::string* err_out);
     bool ensure_lora_scratch(int seq_m, std::string* err_out);
@@ -406,6 +412,10 @@ private:
     float* d_rope_sin_ = nullptr;            // [L_total, 64]
 
     cudaStream_t compute_stream_ = nullptr;
+    cudaGraphExec_t decode_graph_exec_ = nullptr;
+    int decode_graph_w_ = 0;
+    int decode_graph_h_ = 0;
+    int decode_graph_prefix_ = -1;
     std::vector<Q21BlockLora> block_loras_;
     __nv_bfloat16* d_lora_scratch_ = nullptr;
     size_t lora_scratch_elems_ = 0;
