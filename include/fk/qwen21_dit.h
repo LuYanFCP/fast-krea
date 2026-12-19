@@ -306,6 +306,16 @@ private:
         size_t scale_gate = 0;
         size_t scale_proj = 0;
         size_t scale_mlpout = 0;
+        // Per-group scalar max weight scale offsets (4 floats packed in block slab for cuBLASLt FP8 GEMM)
+        size_t smax_qkv = 0;
+        size_t smax_out = 0;
+        size_t smax_gp = 0;
+        size_t smax_mlpout = 0;
+        size_t smax_q = 0;
+        size_t smax_k = 0;
+        size_t smax_v = 0;
+        size_t smax_gate = 0;
+        size_t smax_proj = 0;
         size_t total_bytes = 0;
     };
 
@@ -389,7 +399,10 @@ private:
 
     uint8_t* d_resident_misc_ = nullptr;
     uint8_t* d_resident_blocks_ = nullptr;
-    __nv_bfloat16* d_fp8_w_tmp_ = nullptr; // Reusable BF16 staging buffer for FP8 row-wise dequant
+    __nv_fp8_e4m3* d_fp8_x_ = nullptr; // Reusable FP8 activation scratch for SM120 cuBLASLt W8A8 GEMM
+    size_t fp8_x_elems_ = 0;
+    float* d_fp8_amax_ = nullptr;
+    float* d_fp8_scale_x_ = nullptr;
     int num_resident_blocks_ = 0;
     size_t resident_vram_bytes_ = 0;
 

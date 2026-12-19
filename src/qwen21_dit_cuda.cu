@@ -488,6 +488,123 @@ void launch_q21_dequant_fp8_rowwise_bf16(
         d_src, d_row_scale, d_dst, rows, cols_div8);
 }
 
+// Fast per-token (row-wise) BF16 -> FP8 E4M3 quantization:
+//   row_scale[m] = (max_k |x[m, k]| / 448.0f) * post_scale_mul
+//   dst[m, k]    = fp8_e4m3(x[m, k] / (max_k |x[m, k]| / 448.0f))
+// Eliminates cross-token outlier squashing AND replaces cudaMemset+atomicMax with 1 block/row.
+constexpr float kFp8E4M3MaxVal = 448.0f;
+constexpr float kFp8RowScaleAlpha = 1.0f / 28672.0f; // 1 / (448 * 64)
+constexpr float kFp8RowScaleInvAlpha = 28672.0f;
+
+__global__ void q21_quant_rowwise_bf16_to_fp8_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_fp8_e4m3* __restrict__ dst,
+    float* __restrict__ row_scale_out,
+    int cols_div8) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const uint4* srow = reinterpret_cast<const uint4*>(src) + static_cast<size_t>(row) * static_cast<size_t>(cols_div8);
+    uint2* drow = reinterpret_cast<uint2*>(dst) + static_cast<size_t>(row) * static_cast<size_t>(cols_div8);
+
+    float amax = 0.0f;
+    for (int c = tid; c < cols_div8; c += blockDim.x) {
+        const uint4 raw = srow[c];
+        __nv_bfloat16 vals[8];
+        *reinterpret_cast<uint4*>(vals) = raw;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            amax = fmaxf(amax, fabsf(__bfloat162float(vals[k])));
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    __shared__ float smem[8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) smem[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float t = (lane < 8) ? smem[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, off));
+        if (lane == 0) smem[0] = fmaxf(t, 1e-8f);
+    }
+    __syncthreads();
+    const float row_amax = smem[0];
+    const float inv_s = kFp8E4M3MaxVal / row_amax;
+    if (tid == 0) {
+        row_scale_out[row] = (row_amax / kFp8E4M3MaxVal) * kFp8RowScaleInvAlpha;
+    }
+
+    for (int c = tid; c < cols_div8; c += blockDim.x) {
+        const uint4 raw = srow[c];
+        __nv_bfloat16 vals[8];
+        *reinterpret_cast<uint4*>(vals) = raw;
+        uint8_t qbytes[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float v = fminf(fmaxf(__bfloat162float(vals[k]) * inv_s, -kFp8E4M3MaxVal), kFp8E4M3MaxVal);
+            const __nv_fp8_e4m3 q(v);
+            qbytes[k] = *reinterpret_cast<const uint8_t*>(&q);
+        }
+        drow[c] = *reinterpret_cast<const uint2*>(qbytes);
+    }
+}
+
+void launch_q21_quant_rowwise_bf16_to_fp8(
+    const __nv_bfloat16* d_src,
+    __nv_fp8_e4m3* d_dst,
+    float* d_row_scale,
+    int rows,
+    int cols,
+    cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    q21_quant_rowwise_bf16_to_fp8_kernel<<<rows, 256, 0, stream>>>(
+        d_src, d_dst, d_row_scale, cols >> 3);
+}
+
+// Fast vectorized in-place per-token AND per-output-channel scale epilogue for FP8 W8A8 GEMM:
+//   y[m, n] *= row_scale[m] * rel_scale[n]
+// Requires cols % 8 == 0.
+__global__ void q21_mul_row_col_scale_bf16_kernel(
+    __nv_bfloat16* __restrict__ y,
+    const float* __restrict__ row_scale,
+    const float* __restrict__ rel_scale,
+    int rows,
+    int cols_div8) {
+    const size_t total_vec = static_cast<size_t>(rows) * static_cast<size_t>(cols_div8);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_vec) return;
+    const int row = static_cast<int>(idx / static_cast<size_t>(cols_div8));
+    const int col_v = static_cast<int>(idx - static_cast<size_t>(row) * static_cast<size_t>(cols_div8));
+    const int col_base = col_v << 3;
+    const float rs = row_scale[row];
+    const uint4 raw = reinterpret_cast<const uint4*>(y)[idx];
+    __nv_bfloat16 vals[8];
+    *reinterpret_cast<uint4*>(vals) = raw;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        vals[k] = __float2bfloat16(__bfloat162float(vals[k]) * rs * rel_scale[col_base + k]);
+    }
+    reinterpret_cast<uint4*>(y)[idx] = *reinterpret_cast<const uint4*>(vals);
+}
+
+void launch_q21_mul_row_col_scale_bf16(
+    __nv_bfloat16* d_y,
+    const float* d_row_scale,
+    const float* d_rel_scale,
+    int rows,
+    int cols,
+    cudaStream_t stream) {
+    const int cols_div8 = cols >> 3;
+    const size_t total_vec = static_cast<size_t>(rows) * static_cast<size_t>(cols_div8);
+    if (total_vec == 0) return;
+    constexpr int threads = 256;
+    const int grid = static_cast<int>((total_vec + threads - 1) / threads);
+    q21_mul_row_col_scale_bf16_kernel<<<grid, threads, 0, stream>>>(
+        d_y, d_row_scale, d_rel_scale, rows, cols_div8);
+}
+
 } // namespace
 
 QwenImage21DitEngine::~QwenImage21DitEngine() {
@@ -544,9 +661,18 @@ void QwenImage21DitEngine::unload() noexcept {
         cudaFree(d_resident_blocks_);
         d_resident_blocks_ = nullptr;
     }
-    if (d_fp8_w_tmp_) {
-        cudaFree(d_fp8_w_tmp_);
-        d_fp8_w_tmp_ = nullptr;
+    if (d_fp8_x_) {
+        cudaFree(d_fp8_x_);
+        d_fp8_x_ = nullptr;
+        fp8_x_elems_ = 0;
+    }
+    if (d_fp8_amax_) {
+        cudaFree(d_fp8_amax_);
+        d_fp8_amax_ = nullptr;
+    }
+    if (d_fp8_scale_x_) {
+        cudaFree(d_fp8_scale_x_);
+        d_fp8_scale_x_ = nullptr;
     }
     if (d_resident_misc_) {
         cudaFree(d_resident_misc_);
@@ -586,13 +712,52 @@ void QwenImage21DitEngine::pack_block_to_host(int blk_idx, uint8_t* dst) const {
     copy_t(blk.mlp_proj.weight_name, blk_layout_.mlp_proj);
     copy_t(blk.mlp_out.weight_name, blk_layout_.mlp_out);
     if (model_.is_fp8()) {
-        copy_t(blk.attn_to_q.scale_name, blk_layout_.scale_q);
-        copy_t(blk.attn_to_k.scale_name, blk_layout_.scale_k);
-        copy_t(blk.attn_to_v.scale_name, blk_layout_.scale_v);
-        copy_t(blk.attn_to_out.scale_name, blk_layout_.scale_out);
-        copy_t(blk.mlp_gate.scale_name, blk_layout_.scale_gate);
-        copy_t(blk.mlp_proj.scale_name, blk_layout_.scale_proj);
-        copy_t(blk.mlp_out.scale_name, blk_layout_.scale_mlpout);
+        auto copy_rel_scale = [&](const std::string& name, size_t off, float smax) {
+            const TensorInfo* ti = st_.find(name);
+            const float* src = reinterpret_cast<const float*>(st_.data_ptr(name));
+            float* dst_f = reinterpret_cast<float*>(dst + off);
+            if (!ti || !src) return;
+            const size_t n = ti->numel();
+            const float inv = (smax > 1e-12f) ? (1.0f / smax) : 0.0f;
+            for (size_t i = 0; i < n; ++i) dst_f[i] = src[i] * inv;
+        };
+        auto max_scale = [&](const std::string& name) -> float {
+            const TensorInfo* ti = st_.find(name);
+            const float* src = reinterpret_cast<const float*>(st_.data_ptr(name));
+            if (!ti || !src) return 1.0f;
+            float m = 0.0f;
+            const size_t n = ti->numel();
+            for (size_t i = 0; i < n; ++i) m = std::max(m, std::fabs(src[i]));
+            return std::max(m, 1e-12f);
+        };
+        const float sq = max_scale(blk.attn_to_q.scale_name);
+        const float sk = max_scale(blk.attn_to_k.scale_name);
+        const float sv = max_scale(blk.attn_to_v.scale_name);
+        const float sqkv = std::max({sq, sk, sv});
+        const float sout = max_scale(blk.attn_to_out.scale_name);
+        const float sgate = max_scale(blk.mlp_gate.scale_name);
+        const float sproj = max_scale(blk.mlp_proj.scale_name);
+        const float sgp = std::max(sgate, sproj);
+        const float smout = max_scale(blk.mlp_out.scale_name);
+
+        copy_rel_scale(blk.attn_to_q.scale_name, blk_layout_.scale_q, sqkv);
+        copy_rel_scale(blk.attn_to_k.scale_name, blk_layout_.scale_k, sqkv);
+        copy_rel_scale(blk.attn_to_v.scale_name, blk_layout_.scale_v, sqkv);
+        copy_rel_scale(blk.attn_to_out.scale_name, blk_layout_.scale_out, sout);
+        copy_rel_scale(blk.mlp_gate.scale_name, blk_layout_.scale_gate, sgp);
+        copy_rel_scale(blk.mlp_proj.scale_name, blk_layout_.scale_proj, sgp);
+        copy_rel_scale(blk.mlp_out.scale_name, blk_layout_.scale_mlpout, smout);
+
+        auto write_f32 = [&](size_t off, float v) { std::memcpy(dst + off, &v, sizeof(float)); };
+        write_f32(blk_layout_.smax_qkv, sqkv);
+        write_f32(blk_layout_.smax_out, sout);
+        write_f32(blk_layout_.smax_gp, sgp);
+        write_f32(blk_layout_.smax_mlpout, smout);
+        write_f32(blk_layout_.smax_q, sqkv);
+        write_f32(blk_layout_.smax_k, sqkv);
+        write_f32(blk_layout_.smax_v, sqkv);
+        write_f32(blk_layout_.smax_gate, sgp);
+        write_f32(blk_layout_.smax_proj, sgp);
     }
 }
 
@@ -883,6 +1048,16 @@ bool QwenImage21DitEngine::load(
         blk_layout_.scale_proj   = off; off += blk0.mlp_proj.scale_bytes;
         off = align_up(off, kAlign);
         blk_layout_.scale_mlpout = slot(blk0.mlp_out.scale_bytes);
+        blk_layout_.smax_qkv    = off; off += sizeof(float);
+        blk_layout_.smax_out    = off; off += sizeof(float);
+        blk_layout_.smax_gp     = off; off += sizeof(float);
+        blk_layout_.smax_mlpout = off; off += sizeof(float);
+        blk_layout_.smax_q      = off; off += sizeof(float);
+        blk_layout_.smax_k      = off; off += sizeof(float);
+        blk_layout_.smax_v      = off; off += sizeof(float);
+        blk_layout_.smax_gate   = off; off += sizeof(float);
+        blk_layout_.smax_proj   = off; off += sizeof(float);
+        off = align_up(off, kAlign);
     }
     blk_layout_.total_bytes = off;
 
@@ -951,11 +1126,17 @@ bool QwenImage21DitEngine::load(
 
     if (model_.is_fp8()) {
         const auto& cfg = model_.config();
-        const size_t d_elems = static_cast<size_t>(cfg.hidden_size);
-        const size_t f_elems = static_cast<size_t>(cfg.ffn_hidden_size());
-        const size_t max_elems = std::max(3ULL * d_elems * d_elems, 2ULL * f_elems * d_elems);
-        if (!check_cuda(cudaMalloc(&d_fp8_w_tmp_, max_elems * sizeof(__nv_bfloat16)),
-                        "QwenImage21DitEngine malloc fp8_w_tmp", err_out)) {
+        const int h_lat = height / cfg.vae_spatial_scale;
+        const int w_lat = width / cfg.vae_spatial_scale;
+        const size_t max_seq = static_cast<size_t>(std::max(1, max_text_len) + h_lat * w_lat);
+        const size_t max_k = static_cast<size_t>(std::max(cfg.hidden_size, cfg.ffn_hidden_size()));
+        fp8_x_elems_ = max_seq * max_k;
+        if (!check_cuda(cudaMalloc(&d_fp8_x_, fp8_x_elems_ * sizeof(__nv_fp8_e4m3)),
+                        "QwenImage21DitEngine malloc fp8_x", err_out) ||
+            !check_cuda(cudaMalloc(&d_fp8_amax_, sizeof(float)),
+                        "QwenImage21DitEngine malloc fp8_amax", err_out) ||
+            !check_cuda(cudaMalloc(&d_fp8_scale_x_, max_seq * sizeof(float)),
+                        "QwenImage21DitEngine malloc fp8_scale_x", err_out)) {
             unload();
             return false;
         }
@@ -1129,13 +1310,28 @@ bool QwenImage21DitEngine::run_block(
     const auto* w_norm_k = reinterpret_cast<const __nv_bfloat16*>(d_blk_base + blk_layout_.norm_k);
     const bool fp8 = model_.is_fp8();
     const size_t elem_bytes = fp8 ? 1ULL : 2ULL;
-    auto get_w = [&](size_t w_off, size_t s_off, int rows, int cols) -> const __nv_bfloat16* {
-        if (!fp8) return reinterpret_cast<const __nv_bfloat16*>(d_blk_base + w_off);
-        launch_q21_dequant_fp8_rowwise_bf16(
-            d_blk_base + w_off,
-            reinterpret_cast<const float*>(d_blk_base + s_off),
-            d_fp8_w_tmp_, rows, cols, stream);
-        return d_fp8_w_tmp_;
+
+    auto quant_act = [&](const __nv_bfloat16* d_x, int M, int K) {
+        launch_q21_quant_rowwise_bf16_to_fp8(d_x, d_fp8_x_, d_fp8_scale_x_, M, K, stream);
+    };
+    auto linear_op = [&](const __nv_bfloat16* d_x, bool reuse_q_act, size_t w_off, size_t s_off, size_t smax_off,
+                         __nv_bfloat16* d_y, int M, int N, int K) -> bool {
+        if (!fp8) {
+            return cublas_.gemm_bf16(M, N, K, d_x,
+                                     reinterpret_cast<const __nv_bfloat16*>(d_blk_base + w_off),
+                                     d_y, 1.0f, 0.0f, nullptr, stream, err_out);
+        }
+        if (!reuse_q_act) quant_act(d_x, M, K);
+        if (!cublas_.gemm_fp8_e4m3(M, N, K, d_fp8_x_,
+                                    reinterpret_cast<const __nv_fp8_e4m3*>(d_blk_base + w_off),
+                                    nullptr,
+                                    reinterpret_cast<const float*>(d_blk_base + smax_off),
+                                    d_y, kFp8RowScaleAlpha, stream, err_out)) {
+            return false;
+        }
+        launch_q21_mul_row_col_scale_bf16(
+            d_y, d_fp8_scale_x_, reinterpret_cast<const float*>(d_blk_base + s_off), M, N, stream);
+        return true;
     };
 
     const __nv_bfloat16* scale1_real = d_mod_real + 0 * D;
@@ -1163,8 +1359,8 @@ bool QwenImage21DitEngine::run_block(
                                           blk_layout_.scale_v == blk_layout_.scale_k + static_cast<size_t>(D) * 4ULL)) &&
                                 ((D % 8) == 0);
     if (qkv_contiguous) {
-        const __nv_bfloat16* w_qkv = get_w(blk_layout_.to_q, blk_layout_.scale_q, 3 * D, D);
-        if (!cublas_.gemm_bf16(seq_m, 3 * D, D, d_xmod_, w_qkv, d_mlp_gate_, 1.0f, 0.0f, nullptr, stream, err_out)) {
+        if (!linear_op(d_xmod_, false, blk_layout_.to_q, blk_layout_.scale_q, blk_layout_.smax_qkv,
+                       d_mlp_gate_, seq_m, 3 * D, D)) {
             return false;
         }
         const int d_vec = D / 8;
@@ -1176,12 +1372,11 @@ bool QwenImage21DitEngine::run_block(
             reinterpret_cast<uint4*>(v_dst),
             seq_m, d_vec);
     } else {
-        const __nv_bfloat16* w_q = get_w(blk_layout_.to_q, blk_layout_.scale_q, D, D);
-        if (!cublas_.gemm_bf16(seq_m, D, D, d_xmod_, w_q, d_q_, 1.0f, 0.0f, nullptr, stream, err_out)) return false;
-        const __nv_bfloat16* w_k = get_w(blk_layout_.to_k, blk_layout_.scale_k, D, D);
-        if (!cublas_.gemm_bf16(seq_m, D, D, d_xmod_, w_k, k_dst, 1.0f, 0.0f, nullptr, stream, err_out)) return false;
-        const __nv_bfloat16* w_v = get_w(blk_layout_.to_v, blk_layout_.scale_v, D, D);
-        if (!cublas_.gemm_bf16(seq_m, D, D, d_xmod_, w_v, v_dst, 1.0f, 0.0f, nullptr, stream, err_out)) return false;
+        if (!linear_op(d_xmod_, false, blk_layout_.to_q, blk_layout_.scale_q, blk_layout_.smax_q, d_q_, seq_m, D, D) ||
+            !linear_op(d_xmod_, true,  blk_layout_.to_k, blk_layout_.scale_k, blk_layout_.smax_k, k_dst, seq_m, D, D) ||
+            !linear_op(d_xmod_, true,  blk_layout_.to_v, blk_layout_.scale_v, blk_layout_.smax_v, v_dst, seq_m, D, D)) {
+            return false;
+        }
     }
     const Q21BlockLora* blk_lora =
         (!block_loras_.empty() && layer_idx < static_cast<int>(block_loras_.size()))
@@ -1244,8 +1439,8 @@ bool QwenImage21DitEngine::run_block(
     }
 
     // 5. Attention output projection + tanh-gated residual
-    const __nv_bfloat16* w_out = get_w(blk_layout_.to_out, blk_layout_.scale_out, D, D);
-    if (!cublas_.gemm_bf16(seq_m, D, D, d_attn_out_, w_out, d_xmod_, 1.0f, 0.0f, nullptr, stream, err_out)) {
+    if (!linear_op(d_attn_out_, false, blk_layout_.to_out, blk_layout_.scale_out, blk_layout_.smax_out,
+                   d_xmod_, seq_m, D, D)) {
         return false;
     }
     if (blk_lora && !apply_lora_branches(blk_lora->to_out, d_attn_out_, d_xmod_, seq_m, stream, err_out)) {
@@ -1269,8 +1464,8 @@ bool QwenImage21DitEngine::run_block(
                                 (F == 3 * D);
     __nv_bfloat16* mlp_act = d_mlp_gate_;
     if (mlp_contiguous) {
-        const __nv_bfloat16* w_gp = get_w(blk_layout_.mlp_gate, blk_layout_.scale_gate, 2 * F, D);
-        if (!cublas_.gemm_bf16(seq_m, 2 * F, D, d_xmod_, w_gp, d_mlp_gate_, 1.0f, 0.0f, nullptr, stream, err_out)) {
+        if (!linear_op(d_xmod_, false, blk_layout_.mlp_gate, blk_layout_.scale_gate, blk_layout_.smax_gp,
+                       d_mlp_gate_, seq_m, 2 * F, D)) {
             return false;
         }
         const int f_vec = F / 8;
@@ -1281,10 +1476,10 @@ bool QwenImage21DitEngine::run_block(
             seq_m, f_vec);
         mlp_act = d_q_;
     } else {
-        const __nv_bfloat16* w_gate = get_w(blk_layout_.mlp_gate, blk_layout_.scale_gate, F, D);
-        if (!cublas_.gemm_bf16(seq_m, F, D, d_xmod_, w_gate, d_mlp_gate_, 1.0f, 0.0f, nullptr, stream, err_out)) return false;
-        const __nv_bfloat16* w_proj = get_w(blk_layout_.mlp_proj, blk_layout_.scale_proj, F, D);
-        if (!cublas_.gemm_bf16(seq_m, F, D, d_xmod_, w_proj, d_mlp_up_, 1.0f, 0.0f, nullptr, stream, err_out)) return false;
+        if (!linear_op(d_xmod_, false, blk_layout_.mlp_gate, blk_layout_.scale_gate, blk_layout_.smax_gate, d_mlp_gate_, seq_m, F, D) ||
+            !linear_op(d_xmod_, true,  blk_layout_.mlp_proj, blk_layout_.scale_proj, blk_layout_.smax_proj, d_mlp_up_, seq_m, F, D)) {
+            return false;
+        }
         if (blk_lora) {
             if (!apply_lora_branches(blk_lora->mlp_gate, d_xmod_, d_mlp_gate_, seq_m, stream, err_out) ||
                 !apply_lora_branches(blk_lora->mlp_proj, d_xmod_, d_mlp_up_, seq_m, stream, err_out)) {
@@ -1296,8 +1491,8 @@ bool QwenImage21DitEngine::run_block(
             d_mlp_gate_, d_mlp_up_, mlp_n);
     }
 
-    const __nv_bfloat16* w_mlpout = get_w(blk_layout_.mlp_out, blk_layout_.scale_mlpout, D, F);
-    if (!cublas_.gemm_bf16(seq_m, D, F, mlp_act, w_mlpout, d_xmod_, 1.0f, 0.0f, nullptr, stream, err_out)) {
+    if (!linear_op(mlp_act, false, blk_layout_.mlp_out, blk_layout_.scale_mlpout, blk_layout_.smax_mlpout,
+                   d_xmod_, seq_m, D, F)) {
         return false;
     }
     if (blk_lora && !apply_lora_branches(blk_lora->mlp_out, mlp_act, d_xmod_, seq_m, stream, err_out)) {
