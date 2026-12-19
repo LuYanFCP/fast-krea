@@ -220,7 +220,7 @@ public:
         const std::string& dit_file_or_dir,
         int width,
         int height,
-        int max_text_len = 512,
+        int max_text_len = 1024,
         int max_resident_blocks = -1,
         std::string* err_out = nullptr,
         const std::vector<LoraSpec>& loras = {},

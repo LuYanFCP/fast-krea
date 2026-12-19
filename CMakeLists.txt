@@ -76,6 +76,7 @@ add_library(fast_krea_core STATIC
     src/qwen21_dit.cpp
     src/qwen21_dit_cuda.cu
     src/qwen3_tokenizer.cpp
+    src/prompt_weight.cpp
     src/qwen3_encoder.cu
     src/qwen3_vision.cu
     src/qwen_vae.cu
@@ -152,3 +153,12 @@ if(MSVC)
         $<$<COMPILE_LANGUAGE:CXX>:/W4 /O2 /permissive- /utf-8 /EHsc>
     )
 endif()
+
+add_executable(test_prompt_weight tests/test_prompt_weight.cpp)
+target_link_libraries(test_prompt_weight PRIVATE fast_krea_core)
+if(MSVC)
+    target_compile_options(test_prompt_weight PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4 /O2 /permissive- /utf-8 /EHsc>
+    )
+endif()
+add_test(NAME test_prompt_weight COMMAND test_prompt_weight)

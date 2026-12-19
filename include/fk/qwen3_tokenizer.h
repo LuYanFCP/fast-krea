@@ -37,7 +37,7 @@ public:
 
     static constexpr int kPrefixDropTokens = 34;
     static constexpr int kSuffixTokens = 5;
-    static constexpr int kDefaultMaxOutputTokens = 512;
+    static constexpr int kDefaultMaxOutputTokens = 1024;
 
     static constexpr int32_t kEndOfTextId = 151643;
     static constexpr int32_t kImStartId = 151644;

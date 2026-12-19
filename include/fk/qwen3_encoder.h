@@ -73,7 +73,7 @@ public:
     // Auto-detects 4B FP8 (model.*) vs 8B BF16 (model.language_model.*).
     bool load(
         const std::string& safetensors_path,
-        int max_seq_len = 546,
+        int max_seq_len = 1058,
         std::string* err_out = nullptr,
         Qwen3OutputMode output_mode = Qwen3OutputMode::Tapped12);
 

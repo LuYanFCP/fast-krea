@@ -4,6 +4,7 @@
 #include "fk/lora.h"
 #include "fk/memory.h"
 #include "fk/png_writer.h"
+#include "fk/prompt_weight.h"
 #include "fk/qwen21_dit.h"
 #include "fk/qwen21_vae.h"
 #include "fk/qwen3_encoder.h"
@@ -1311,7 +1312,7 @@ int main(int argc, char** argv) {
 
     if (!use_staged) {
         auto t0 = Clock::now();
-        if (!te.load(opt.te_path, 546, &err)) {
+        if (!te.load(opt.te_path, 1058, &err)) {
             std::fprintf(stderr, "Failed to load Qwen3-VL text encoder: %s\n", err.c_str());
             return 1;
         }
@@ -1392,18 +1393,62 @@ int main(int argc, char** argv) {
         }
 
         // Tokenize positive prompt (and negative prompt if needed for the first time)
-        auto tokens = tokenizer.encode_krea2_prompt(req.prompt);
+        auto tokenize_weighted_krea2 = [&](const fk::ParsedPrompt& pp,
+                                           std::vector<float>& out_weights) -> std::vector<int32_t> {
+            out_weights.clear();
+            if (!pp.has_weights) {
+                return tokenizer.encode_krea2_prompt(pp.plain_text);
+            }
+            const auto prefix = tokenizer.encode(fk::Qwen3Tokenizer::kKrea2PromptPrefix);
+            const auto suffix = tokenizer.encode(fk::Qwen3Tokenizer::kKrea2PromptSuffix);
+            const size_t max_total = static_cast<size_t>(
+                fk::Qwen3Tokenizer::kDefaultMaxOutputTokens + fk::Qwen3Tokenizer::kPrefixDropTokens);
+            const size_t max_user = (max_total > prefix.size() + suffix.size())
+                                        ? (max_total - prefix.size() - suffix.size())
+                                        : 0;
+            std::vector<int32_t> ids;
+            ids.reserve(prefix.size() + max_user + suffix.size());
+            ids.insert(ids.end(), prefix.begin(), prefix.end());
+
+            std::vector<float> user_weights;
+            size_t user_count = 0;
+            for (const auto& seg : pp.segments) {
+                if (user_count >= max_user) break;
+                const auto seg_ids = tokenizer.encode(seg.text);
+                for (int32_t tid : seg_ids) {
+                    if (user_count >= max_user) break;
+                    ids.push_back(tid);
+                    user_weights.push_back(seg.weight);
+                    ++user_count;
+                }
+            }
+            ids.insert(ids.end(), suffix.begin(), suffix.end());
+            out_weights.assign(user_weights.begin(), user_weights.end());
+            out_weights.insert(out_weights.end(), suffix.size(), 1.0f);
+            return ids;
+        };
+
+        const fk::ParsedPrompt pos_parsed = fk::parse_prompt_weights(req.prompt);
+        std::vector<float> pos_token_weights;
+        auto tokens = tokenize_weighted_krea2(pos_parsed, pos_token_weights);
         int L_in = static_cast<int>(tokens.size());
         int L_out = L_in - fk::Qwen3Tokenizer::kPrefixDropTokens;
         if (L_out <= 0) {
             return fail("Error: tokenized prompt too short (" + std::to_string(L_in) + " tokens)");
         }
+        if (pos_parsed.has_weights) {
+            std::printf("  [PromptWeight] Active (%zu segments, %d tokens)\n",
+                        pos_parsed.segments.size(), L_out);
+        }
 
         std::vector<int32_t> neg_tokens;
+        std::vector<float> neg_token_weights;
+        fk::ParsedPrompt neg_parsed;
         int L_neg_in = 0;
         const bool need_te_neg = use_cfg && h_neg_hiddens_cache.empty() && (d_persistent_uncond_ctx == nullptr);
         if (need_te_neg) {
-            neg_tokens = tokenizer.encode_krea2_prompt(req.neg_prompt);
+            neg_parsed = fk::parse_prompt_weights(req.neg_prompt);
+            neg_tokens = tokenize_weighted_krea2(neg_parsed, neg_token_weights);
             L_neg_in = static_cast<int>(neg_tokens.size());
             cached_L_neg_out = L_neg_in - fk::Qwen3Tokenizer::kPrefixDropTokens;
             if (cached_L_neg_out <= 0) {
@@ -1453,7 +1498,7 @@ int main(int argc, char** argv) {
                     cudaFree(d_hiddens);
                     return fail("TE encode failed: " + err);
                 }
-                if (opt.enable_prompt_cache) {
+                if (opt.enable_prompt_cache || pos_parsed.has_weights) {
                     cached_pos_bytes.resize(hiddens_bytes);
                     cudaMemcpyAsync(cached_pos_bytes.data(), d_hiddens, hiddens_bytes, cudaMemcpyDeviceToHost, stream);
                 }
@@ -1476,9 +1521,24 @@ int main(int argc, char** argv) {
                 cudaMemcpyAsync(h_neg_hiddens_cache.data(), d_neg_hid, neg_bytes, cudaMemcpyDeviceToHost, stream);
                 cudaStreamSynchronize(stream);
                 cudaFree(d_neg_hid);
+                if (neg_parsed.has_weights) {
+                    const int stride = static_cast<int>(neg_bytes / (sizeof(uint16_t) * static_cast<size_t>(cached_L_neg_out)));
+                    fk::apply_token_weights_bf16(
+                        reinterpret_cast<uint16_t*>(h_neg_hiddens_cache.data()),
+                        cached_L_neg_out, stride, neg_token_weights, /*preserve_rms=*/true);
+                }
                 prompt_cache.put(req.neg_prompt, L_neg_in, cached_L_neg_out, h_neg_hiddens_cache.data(), neg_bytes);
             } else {
                 cudaStreamSynchronize(stream);
+            }
+            if (!pos_hit && pos_parsed.has_weights) {
+                const int stride = static_cast<int>(hiddens_bytes / (sizeof(uint16_t) * static_cast<size_t>(L_out)));
+                const float rscale = fk::apply_token_weights_bf16(
+                    reinterpret_cast<uint16_t*>(cached_pos_bytes.data()),
+                    L_out, stride, pos_token_weights, /*preserve_rms=*/true);
+                cudaMemcpyAsync(d_hiddens, cached_pos_bytes.data(), hiddens_bytes, cudaMemcpyHostToDevice, stream);
+                cudaStreamSynchronize(stream);
+                std::printf("  [PromptWeight] Applied token weights (rms_scale=%.4f)\n", rscale);
             }
             if (!pos_hit && opt.enable_prompt_cache) {
                 prompt_cache.put(req.prompt, L_in, L_out, cached_pos_bytes.data(), hiddens_bytes);
