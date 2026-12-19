@@ -76,3 +76,22 @@ Dimensions are automatically aligned to multiples of 32 (`16 × 2`). Strict stag
 | **Stage 3: 64-ch 16× RGBA VAE** | Untiled `1×1` decode -> RGBA PNG | **`589–695 ms`** | `< 1.0 GiB` |
 
 At **2048×2048** T2I (`128×128` latents), `WddmVramBudget` automatically selects **27 resident + 5 streamed blocks** (`13.67 GiB` VRAM + `2.03 GiB` pinned host RAM).
+
+---
+
+## Native FP8 E4M3 & SM120 Row-wise W8A8 Tensor Core GEMM
+
+Passing `--dit models\qwen_image_2.1_turbo\Qwen-Image-2.1-Turbo-FP8.safetensors` (or selecting `dit_precision = auto/fp8` in ComfyUI `FastQwen21Sampler`) enables the native TorchAO row-wise FP8 E4M3 path (`._weight_qdata` + `._weight_scale` `[out, 1]`):
+
+| Metric (`1024×1024`, RTX 5080, 8-step) | BF16 (`29 res + 3 stream`) | FP8 W8A16 Dequant (`32/32`) | **FP8 W8A8 Row-wise TC (`32/32`)** | **+ Fused Epilogue (`LUY-17`)** |
+| :--- | :---: | :---: | :---: | :---: |
+| DiT Load | 15.81 s | 7.40 s | 7.83 s | 8.15 s |
+| Peak VRAM | 13.26 GiB | 7.17 GiB | **7.17 GiB** | **7.17 GiB** |
+| Step 0 (Prefill) | 1,583.0 ms | 1,461.2 ms | **409.4 ms** | — |
+| Decode avg (steps 1..7) | 579.1 ms | 609.3 ms | 252.7 ms | **233.6–242.6 ms** |
+| Total Denoise (8 steps) | 6,105.5 ms | 5,734.4 ms | **2,544.6 ms** | — |
+| Fidelity vs BF16 | baseline | `MAE=4.70` / `28.28 dB` | **`MAE=4.68` / `28.43 dB`** | `nan=0` |
+
+- **Per-token FP8 activation quantization** eliminates outlier squashing (`15.16 dB -> 28.43 dB PSNR`) without `cudaMemset`/`atomicMax`.
+- **Fused QKV Split & SwiGLU epilogue (`LUY-17`)** folds `row_scale[m] * rel_scale[n]` directly into `q21_split_qkv_bf16_kernel` and `q21_swiglu_packed_bf16_kernel`, removing 64 kernel launches/step and 2 full HBM tensor roundtrips per block.
+- **Online FP8 Qwen3-VL-8B Text Encoder (`LUY-18`)** quantizes BF16 weights on load (`~12.9 GiB -> 6.47 GiB`), keeping all 36 layers resident on 16 GB VRAM (measured warm compute: `layers 1..35 = 187.5 ms`, `5.3 ms/layer`).

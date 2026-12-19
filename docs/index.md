@@ -13,8 +13,14 @@ This directory documents the core engineering architecture and inference optimiz
 | [**`bf16_weight_fusion.md`**](bf16_weight_fusion.md) | Zero-VRAM BF16 GEMM fusion (`QKV+Gate` & `Gate+Up`) | Fuses 6 input projections per block into 2 large GEMMs (`4-in-1` + `2-in-1`) using contiguous `BlockBlobLayout`, `VramArena` dead-region reuse, and 128-bit `uint4` kernels (**-67%** input `d_h` GDDR7 traffic, 0 extra VRAM, bit-exact). |
 | [**`prompt_embedding_cache.md`**](prompt_embedding_cache.md) | Two-tier Qwen3-VL prompt embedding cache | Caches `[L_out, 12, 2560]` BF16 tapped hiddens in RAM + temp disk (`.fkpc`), cutting repeated-prompt `Staged` TE latency from **`12,960 ms -> 1.1 ms`** (bit-exact). |
 | [**`lora_side_branch.md`**](lora_side_branch.md) | Runtime BF16 LoRA side-branch (`--lora-mode side`) | Keeps quantized NVFP4/FP8 weights bit-exact (**0 quantization loss** vs ~13% survival on NVFP4 merge), eliminates ~20.7 s load-time merge on streamed BF16 blocks, and supports per-request `lora_scale`. |
-| [**`qwen_image_21.md`**](qwen_image_21.md) | Qwen-Image-2.1-Turbo T2I / I2I / LoRA (`--model qwen21`) | Full zero-Python pipeline with `--serve` resident mode, **QKV 3-in-1 + MLP 2-in-1 fusion**, **SM120 FP8 FlashAttention**, **hybrid LoRA** (Diffusers/ComfyUI/Kohya), and ComfyUI live `ProgressBar`: **`6.43–7.04 s`** hot E2E (**`588.7 ms`/decode step**, 5.07× vs one-shot). |
+| [**`qwen_image_21.md`**](qwen_image_21.md) | Qwen-Image-2.1-Turbo T2I / I2I / FP8 / LoRA | Full zero-Python pipeline with `--serve` resident mode, **SM120 row-wise FP8 W8A8 Tensor Core GEMM** + fused QKV/SwiGLU epilogue (**`32/32 res`**, **`7.17 GiB`**, **`233.6 ms`/decode step**, **`2.54 s` denoise**, **`28.43 dB PSNR`** vs BF16), and online FP8 **Qwen3-VL-8B TE** (**`6.47 GiB`**). |
 | [**`qwen21_inpaint.md`**](qwen21_inpaint.md) | Qwen-Image-2.1 Latent Mask Inpainting (`--mask`) | Exact Flow-Matching latent mask blending with separable box-blur feathering (`--mask-blur`), ComfyUI `MASK` port & `workflows/qwen21_inpaint.json`: **`43.51 dB PSNR`** (`MAE=0.89`) unmasked fidelity. |
+
+## Recent Milestones (`LUY-10` – `LUY-19`)
+
+- **Krea-2 Img2Img & Latent Mask Inpainting** (`LUY-10`, `LUY-15`): Native CUDA `QwenImageVaeEncoder` (`47.49 dB PSNR` roundtrip), `denoise` schedule truncation, and per-step latent mask blending (**`47.04 dB PSNR`** unmasked fidelity).
+- **Prompt Weighting & 1024+ Tokens** (`LUY-11`, `LUY-14`): ComfyUI `(phrase:weight)` / `(phrase)` / `[phrase]` parsing with RMS-preserving BF16 scaling on both Krea-2 & Qwen-Image-2.1, plus `1024` output token support.
+- **ComfyUI Experience** (`LUY-12`, `LUY-13`, `LUY-16`, `LUY-19`): Real-time Krea-2 `--serve` progress events (`1/N..N/N`), safetensors header LoRA diagnostics, `batch_size` (`1..16`), `dit_precision` (`auto/fp8/bf16`), `web/js/` inline status preview, and **6 example workflows** under `workflows/`.
 
 ---
 
