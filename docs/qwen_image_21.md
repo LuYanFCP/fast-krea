@@ -58,11 +58,13 @@ Dimensions are automatically aligned to multiples of 32 (`16 × 2`). Strict stag
 ## 3. Verified RTX 5080 (16 GB WDDM, CUDA 13.1) Benchmarks
 
 ### T2I (1024×1024, 8-step Turbo, `nan=0`)
-| Stage | Residency / Mode | Load Time | Compute Time | Peak VRAM |
+| Stage / Mode | Residency / Details | Load Time | Compute / E2E Time | Peak VRAM |
 |---|---|---:|---:|---:|
 | **Stage 1: Qwen3-VL-8B BF16** | 36/36 layers resident (`embed_tokens` CPU mmap) | `12.07 s` | `9.11 s` (cold; `0 ms` cached) | `12.98 GiB` |
-| **Stage 2: Qwen-Image-2.1 DiT** | 29 resident + 3 streamed blocks (`PinnedRingStreamer`) | `14.38 s` | `6.84 s` (`step0=2.28 s`, **`decode_avg=646 ms`**) | `13.26 GiB` |
-| **Stage 3: 64-ch 16× RGBA VAE** | Untiled `1×1` (`64×64` latents) | `0.82 s` | `0.59–0.74 s` | `< 1.0 GiB` |
+| **Stage 2: Qwen-Image-2.1 DiT** | `29/32` res + `3/32` stream (QKV 3-in-1 + MLP 2-in-1 + SM120 FP8 FA) | `5.28 s` (warm) | **`decode_avg=588.7 ms`** | `13.26 GiB` |
+| **Stage 3: 64-ch 16× RGBA VAE** | Untiled `1×1` (CLI) / `32×32` `3×3` tiled (`--serve`) | `0.42–0.82 s` | `0.59–1.04 s` | `< 1.0 GiB` |
+| **`--serve` Cold Request (via `fk_engine.py`)** | `27/32` res + `5/32` stream, Prompt Cache hit | `4.43–7.24 s` | **`11.25–14.73 s`** (vs `32.57 s` one-shot) | `12.45 GiB` |
+| **`--serve` Hot Request (via `fk_engine.py`)** | `27/32` res + `5/32` stream, DiT kept resident across `3×3` VAE | **`0.0 ms`** | **`7.04 s`** (`dit=5.07–5.14 s`, **4.63× faster**) | `12.45 GiB` |
 
 ### Reference-Image Editing I2I (1024×1024 ref + 1024×1024 output, 8-step Turbo, `nan=0`)
 | Stage | Details | Compute Time | Peak VRAM |

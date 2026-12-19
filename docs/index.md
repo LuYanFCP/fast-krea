@@ -9,11 +9,11 @@ This directory documents the core engineering architecture and inference optimiz
 | Document | Focus | Key Impact |
 | :--- | :--- | :--- |
 | [**`architecture.md`**](architecture.md) | Core engine architecture & Krea-2 schema | Zero-Python C++20/CUDA runtime, Blackwell `sm_120` NVFP4 (`820+ TFLOPS`), `WddmVramBudget`, and 3-stage component residency (`TE -> DiT -> VAE`). |
-| [**`bf16_pinned_ring.md`**](bf16_pinned_ring.md) | BF16 3-stage streaming, Lookahead & page-cache guard | Runs full **24.5 GiB BF16 DiT** on 16 GB WDDM GPUs with only **`1.62 GiB` pinned RAM** (-88.9%), **4.8×–7.5× faster cold load** (`35.9 s -> 4.66–7.51 s`, `1.99 s` at `R=0`), Cross-Step Lookahead, and `FILE_FLAG_NO_BUFFERING` anti-thrashing. |
+| [**`bf16_pinned_ring.md`**](bf16_pinned_ring.md) | BF16 3-stage streaming, adaptive WDDM & hot reuse | Runs full **24.5 GiB BF16 DiT** on 16 GB WDDM GPUs with **`1.62 GiB` pinned RAM** (-88.9%), adaptive `R` step-down, 4-thread `ParallelMemcpyPool`, hot DiT reuse across tiled VAE: Krea-2 **NVFP4 `1.88 s`**, **FP8 `3.46 s`**, **BF16 `21.06 s`** (hot 1024×1024 8-step). |
 | [**`bf16_weight_fusion.md`**](bf16_weight_fusion.md) | Zero-VRAM BF16 GEMM fusion (`QKV+Gate` & `Gate+Up`) | Fuses 6 input projections per block into 2 large GEMMs (`4-in-1` + `2-in-1`) using contiguous `BlockBlobLayout`, `VramArena` dead-region reuse, and 128-bit `uint4` kernels (**-67%** input `d_h` GDDR7 traffic, 0 extra VRAM, bit-exact). |
 | [**`prompt_embedding_cache.md`**](prompt_embedding_cache.md) | Two-tier Qwen3-VL prompt embedding cache | Caches `[L_out, 12, 2560]` BF16 tapped hiddens in RAM + temp disk (`.fkpc`), cutting repeated-prompt `Staged` TE latency from **`12,960 ms -> 1.1 ms`** (bit-exact). |
 | [**`lora_side_branch.md`**](lora_side_branch.md) | Runtime BF16 LoRA side-branch (`--lora-mode side`) | Keeps quantized NVFP4/FP8 weights bit-exact (**0 quantization loss** vs ~13% survival on NVFP4 merge), eliminates ~20.7 s load-time merge on streamed BF16 blocks, and supports per-request `lora_scale`. |
-| [**`qwen_image_21.md`**](qwen_image_21.md) | Qwen-Image-2.1-Turbo native CUDA T2I (`--model qwen21`) | Full zero-Python pipeline for Qwen-Image-2.1-Turbo (Qwen3-VL-8B BF16 + 7B Block-Causal DiT with Prefix KV Cache + 64-ch 16× RGBA Tiled VAE): **6.84 s** 8-step 1024×1024 denoise (`646 ms`/decode step) & **1.03 s** VAE decode on RTX 5080 16 GB. |
+| [**`qwen_image_21.md`**](qwen_image_21.md) | Qwen-Image-2.1-Turbo T2I / I2I / LoRA (`--model qwen21`) | Full zero-Python pipeline with `--serve` resident mode, **QKV 3-in-1 + MLP 2-in-1 fusion**, **SM120 FP8 FlashAttention**, **hybrid LoRA** (Diffusers/ComfyUI/Kohya), and ComfyUI live `ProgressBar`: **`7.04 s`** hot E2E (**`588.7 ms`/decode step**, 4.63× vs one-shot). |
 
 ---
 
