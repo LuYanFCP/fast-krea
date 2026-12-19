@@ -245,25 +245,51 @@ __global__ void q21_split_qkv_bf16_kernel(
     uint4* __restrict__ k,
     uint4* __restrict__ v,
     int seq_m,
-    int d_vec) {
+    int d_vec,
+    const float* __restrict__ row_scale,
+    const float* __restrict__ rel_scale) {
     const size_t total = static_cast<size_t>(seq_m) * static_cast<size_t>(d_vec);
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     const int row = static_cast<int>(idx / static_cast<size_t>(d_vec));
     const int col = static_cast<int>(idx - static_cast<size_t>(row) * static_cast<size_t>(d_vec));
     const size_t src_base = static_cast<size_t>(row) * static_cast<size_t>(3 * d_vec) + static_cast<size_t>(col);
-    q[idx] = qkv[src_base];
-    k[idx] = qkv[src_base + static_cast<size_t>(d_vec)];
-    v[idx] = qkv[src_base + static_cast<size_t>(2 * d_vec)];
+    uint4 qv = qkv[src_base];
+    uint4 kv = qkv[src_base + static_cast<size_t>(d_vec)];
+    uint4 vv = qkv[src_base + static_cast<size_t>(2 * d_vec)];
+    if (row_scale && rel_scale) {
+        const float rs = row_scale[row];
+        const int col_base = col << 3;
+        const int d_elems = d_vec << 3;
+        __nv_bfloat16 qb[8], kb[8], vb[8];
+        *reinterpret_cast<uint4*>(qb) = qv;
+        *reinterpret_cast<uint4*>(kb) = kv;
+        *reinterpret_cast<uint4*>(vb) = vv;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            qb[i] = __float2bfloat16(__bfloat162float(qb[i]) * rs * rel_scale[col_base + i]);
+            kb[i] = __float2bfloat16(__bfloat162float(kb[i]) * rs * rel_scale[d_elems + col_base + i]);
+            vb[i] = __float2bfloat16(__bfloat162float(vb[i]) * rs * rel_scale[2 * d_elems + col_base + i]);
+        }
+        qv = *reinterpret_cast<const uint4*>(qb);
+        kv = *reinterpret_cast<const uint4*>(kb);
+        vv = *reinterpret_cast<const uint4*>(vb);
+    }
+    q[idx] = qv;
+    k[idx] = kv;
+    v[idx] = vv;
 }
 
 // Vectorized fused SwiGLU on packed Gate+Proj [seq_m, 2*F] -> out[seq_m, F]
 // Uses uint4 (8 BF16 elements per transaction). Requires F % 8 == 0 (12288 % 8 == 0).
+// Supports optional fused FP8 row_scale[m] * rel_scale[n] epilogue.
 __global__ void q21_swiglu_packed_bf16_kernel(
     const uint4* __restrict__ gate_up,
     uint4* __restrict__ out,
     int seq_m,
-    int f_vec) {
+    int f_vec,
+    const float* __restrict__ row_scale,
+    const float* __restrict__ rel_scale) {
     const size_t total = static_cast<size_t>(seq_m) * static_cast<size_t>(f_vec);
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
@@ -277,11 +303,23 @@ __global__ void q21_swiglu_packed_bf16_kernel(
     const __nv_bfloat16* ub = reinterpret_cast<const __nv_bfloat16*>(&uv);
     uint4 ov;
     __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&ov);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const float g = __bfloat162float(gb[i]);
-        const float u = __bfloat162float(ub[i]);
-        ob[i] = __float2bfloat16((g / (1.0f + expf(-g))) * u);
+    if (row_scale && rel_scale) {
+        const float rs = row_scale[row];
+        const int col_base = col << 3;
+        const int f_elems = f_vec << 3;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float g = __bfloat162float(gb[i]) * rs * rel_scale[col_base + i];
+            const float u = __bfloat162float(ub[i]) * rs * rel_scale[f_elems + col_base + i];
+            ob[i] = __float2bfloat16((g / (1.0f + expf(-g))) * u);
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float g = __bfloat162float(gb[i]);
+            const float u = __bfloat162float(ub[i]);
+            ob[i] = __float2bfloat16((g / (1.0f + expf(-g))) * u);
+        }
     }
     out[idx] = ov;
 }
@@ -1315,7 +1353,7 @@ bool QwenImage21DitEngine::run_block(
         launch_q21_quant_rowwise_bf16_to_fp8(d_x, d_fp8_x_, d_fp8_scale_x_, M, K, stream);
     };
     auto linear_op = [&](const __nv_bfloat16* d_x, bool reuse_q_act, size_t w_off, size_t s_off, size_t smax_off,
-                         __nv_bfloat16* d_y, int M, int N, int K) -> bool {
+                         __nv_bfloat16* d_y, int M, int N, int K, bool apply_scale = true) -> bool {
         if (!fp8) {
             return cublas_.gemm_bf16(M, N, K, d_x,
                                      reinterpret_cast<const __nv_bfloat16*>(d_blk_base + w_off),
@@ -1329,8 +1367,10 @@ bool QwenImage21DitEngine::run_block(
                                     d_y, kFp8RowScaleAlpha, stream, err_out)) {
             return false;
         }
-        launch_q21_mul_row_col_scale_bf16(
-            d_y, d_fp8_scale_x_, reinterpret_cast<const float*>(d_blk_base + s_off), M, N, stream);
+        if (apply_scale) {
+            launch_q21_mul_row_col_scale_bf16(
+                d_y, d_fp8_scale_x_, reinterpret_cast<const float*>(d_blk_base + s_off), M, N, stream);
+        }
         return true;
     };
 
@@ -1360,7 +1400,7 @@ bool QwenImage21DitEngine::run_block(
                                 ((D % 8) == 0);
     if (qkv_contiguous) {
         if (!linear_op(d_xmod_, false, blk_layout_.to_q, blk_layout_.scale_q, blk_layout_.smax_qkv,
-                       d_mlp_gate_, seq_m, 3 * D, D)) {
+                       d_mlp_gate_, seq_m, 3 * D, D, /*apply_scale=*/false)) {
             return false;
         }
         const int d_vec = D / 8;
@@ -1370,7 +1410,9 @@ bool QwenImage21DitEngine::run_block(
             reinterpret_cast<uint4*>(d_q_),
             reinterpret_cast<uint4*>(k_dst),
             reinterpret_cast<uint4*>(v_dst),
-            seq_m, d_vec);
+            seq_m, d_vec,
+            fp8 ? d_fp8_scale_x_ : nullptr,
+            fp8 ? reinterpret_cast<const float*>(d_blk_base + blk_layout_.scale_q) : nullptr);
     } else {
         if (!linear_op(d_xmod_, false, blk_layout_.to_q, blk_layout_.scale_q, blk_layout_.smax_q, d_q_, seq_m, D, D) ||
             !linear_op(d_xmod_, true,  blk_layout_.to_k, blk_layout_.scale_k, blk_layout_.smax_k, k_dst, seq_m, D, D) ||
@@ -1465,7 +1507,7 @@ bool QwenImage21DitEngine::run_block(
     __nv_bfloat16* mlp_act = d_mlp_gate_;
     if (mlp_contiguous) {
         if (!linear_op(d_xmod_, false, blk_layout_.mlp_gate, blk_layout_.scale_gate, blk_layout_.smax_gp,
-                       d_mlp_gate_, seq_m, 2 * F, D)) {
+                       d_mlp_gate_, seq_m, 2 * F, D, /*apply_scale=*/false)) {
             return false;
         }
         const int f_vec = F / 8;
@@ -1473,7 +1515,9 @@ bool QwenImage21DitEngine::run_block(
         q21_swiglu_packed_bf16_kernel<<<static_cast<int>((mlp_vec_n + 255ULL) / 256ULL), 256, 0, stream>>>(
             reinterpret_cast<const uint4*>(d_mlp_gate_),
             reinterpret_cast<uint4*>(d_q_),
-            seq_m, f_vec);
+            seq_m, f_vec,
+            fp8 ? d_fp8_scale_x_ : nullptr,
+            fp8 ? reinterpret_cast<const float*>(d_blk_base + blk_layout_.scale_gate) : nullptr);
         mlp_act = d_q_;
     } else {
         if (!linear_op(d_xmod_, false, blk_layout_.mlp_gate, blk_layout_.scale_gate, blk_layout_.smax_gate, d_mlp_gate_, seq_m, F, D) ||
