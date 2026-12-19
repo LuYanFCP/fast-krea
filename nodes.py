@@ -197,6 +197,42 @@ def make_progress_callback(total_steps: int):
         return None
 
 
+def make_batch_progress_callback(batch_size: int, steps_per_item: int):
+    """Return (set_item_idx, on_progress) spanning batch_size * steps_per_item."""
+    batch_size = max(1, int(batch_size))
+    steps_per_item = max(1, int(steps_per_item))
+    if batch_size == 1:
+        return (lambda _idx: None), make_progress_callback(steps_per_item)
+    try:
+        from comfy.utils import ProgressBar  # type: ignore
+        pbar = ProgressBar(batch_size * steps_per_item)
+        state = {"item": 0, "done": 0}
+
+        def _set_item(idx: int) -> None:
+            state["item"] = int(idx)
+
+        def _cb(step: int, total: int) -> None:
+            per = max(1, int(total) if total > 0 else steps_per_item)
+            target_total = batch_size * per
+            if pbar.total != target_total:
+                pbar.total = target_total
+            cur = state["item"] * per + max(0, min(int(step), per))
+            if cur > state["done"]:
+                pbar.update(cur - state["done"])
+                state["done"] = cur
+
+        return _set_item, _cb
+    except Exception:
+        return (lambda _idx: None), None
+
+
+def concat_image_tensors(images: List[Any]) -> Any:
+    if len(images) == 1:
+        return images[0]
+    import torch  # type: ignore
+    return torch.cat(images, dim=0)
+
+
 def engine_from_input(engine: Any) -> Dict[str, Any]:
     if not isinstance(engine, dict) or "launch" not in engine:
         raise FastKreaError("the 'engine' input must come from a Fast Krea 2 Model Loader node")
@@ -471,6 +507,7 @@ class FastKreaSampler:
                 "denoise": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
                 "mask": ("MASK",),
                 "mask_blur": ("INT", {"default": 1, "min": 0, "max": 8, "step": 1}),
+                "batch_size": ("INT", {"default": 1, "min": 1, "max": 16, "step": 1}),
                 "lora_scale": ("FLOAT", {"default": 1.0, "min": -2.0, "max": 2.0, "step": 0.05}),
                 "free_comfy_vram": ("BOOLEAN", {"default": True}),
                 "unload_after": ("BOOLEAN", {"default": False}),
@@ -484,7 +521,7 @@ class FastKreaSampler:
 
     def generate(self, engine, prompt, width, height, steps, seed, cfg, mu, fp4_mode,
                  attention, cuda_graph, tiled_vae, negative_prompt="", init_image=None,
-                 denoise=1.0, mask=None, mask_blur=1, lora_scale=1.0,
+                 denoise=1.0, mask=None, mask_blur=1, batch_size=1, lora_scale=1.0,
                  free_comfy_vram=True, unload_after=False):
         engine = engine_from_input(engine)
         if not str(prompt).strip():
@@ -493,14 +530,18 @@ class FastKreaSampler:
         if free_comfy_vram:
             globals()["free_comfy_vram"]()
 
+        n_batch = max(1, min(16, int(batch_size)))
         out_dir = temp_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
         run_tag = uuid.uuid4().hex[:12]
-        filename = f"fast_krea_{run_tag}.png"
-        out_path = str(out_dir / filename)
 
         init_path = ""
         mask_path = ""
+        images: List[Any] = []
+        ui_images: List[Dict[str, str]] = []
+        reply: Dict[str, Any] = {}
+        set_item, on_progress = make_batch_progress_callback(n_batch, int(steps))
+        t0 = time.time()
         try:
             if init_image is not None:
                 init_path = str(out_dir / f"fast_krea_init_{run_tag}.png")
@@ -509,36 +550,43 @@ class FastKreaSampler:
                 mask_path = str(out_dir / f"fast_krea_mask_{run_tag}.png")
                 save_mask_tensor(mask, mask_path)
 
-            request = {
-                "prompt": str(prompt),
-                "neg_prompt": str(negative_prompt or ""),
-                "out": out_path,
-                "width": int(width),
-                "height": int(height),
-                "steps": int(steps),
-                "seed": int(seed),
-                "cfg": float(cfg),
-                "mu": float(mu),
-                "fp4_mode": str(fp4_mode),
-                "fp8_attn": attention == "fp8",
-                "cuda_graph": bool(cuda_graph),
-                "tiled_vae": {"auto": -1, "on": 1, "off": 0}[tiled_vae],
-                "lora_scale": float(lora_scale),
-                "denoise": float(denoise),
-                "mask_blur": int(mask_blur),
-            }
-            if init_path:
-                request["init_image"] = init_path
-            if mask_path:
-                request["mask"] = mask_path
+            for b in range(n_batch):
+                set_item(b)
+                filename = f"fast_krea_{run_tag}.png" if n_batch == 1 else f"fast_krea_{run_tag}_{b}.png"
+                out_path = str(out_dir / filename)
+                request = {
+                    "prompt": str(prompt),
+                    "neg_prompt": str(negative_prompt or ""),
+                    "out": out_path,
+                    "width": int(width),
+                    "height": int(height),
+                    "steps": int(steps),
+                    "seed": int(seed) + b,
+                    "cfg": float(cfg),
+                    "mu": float(mu),
+                    "fp4_mode": str(fp4_mode),
+                    "fp8_attn": attention == "fp8",
+                    "cuda_graph": bool(cuda_graph),
+                    "tiled_vae": {"auto": -1, "on": 1, "off": 0}[tiled_vae],
+                    "lora_scale": float(lora_scale),
+                    "denoise": float(denoise),
+                    "mask_blur": int(mask_blur),
+                }
+                if init_path:
+                    request["init_image"] = init_path
+                if mask_path:
+                    request["mask"] = mask_path
 
-            t0 = time.time()
-            reply = ENGINE.generate(
-                engine["launch"],
-                request,
-                exe_hint=engine.get("executable", ""),
-                on_progress=make_progress_callback(int(steps)),
-            )
+                reply = ENGINE.generate(
+                    engine["launch"],
+                    request,
+                    exe_hint=engine.get("executable", ""),
+                    on_progress=on_progress,
+                )
+                if not os.path.isfile(out_path):
+                    raise FastKreaError(f"engine did not produce an image at {out_path}")
+                images.append(load_image_tensor(out_path))
+                ui_images.append({"filename": filename, "subfolder": "", "type": "temp"})
             elapsed = time.time() - t0
         finally:
             for p in (init_path, mask_path):
@@ -550,8 +598,8 @@ class FastKreaSampler:
         timings = reply.get("timings_ms", {})
         res_status = format_residency_status(ENGINE.ready_info(), reply)
         status_line = (
-            f"generated {reply.get('width', width)}x{reply.get('height', height)} in {elapsed:.2f}s "
-            f"(engine {timings.get('total', 0.0) / 1000.0:.2f}s, mode={reply.get('mode', 'serve')}, "
+            f"generated {n_batch}x {reply.get('width', width)}x{reply.get('height', height)} in {elapsed:.2f}s "
+            f"(last engine {timings.get('total', 0.0) / 1000.0:.2f}s, mode={reply.get('mode', 'serve')}, "
             f"lora_scale={float(lora_scale):.2f}, {res_status})"
         )
         log(status_line)
@@ -559,16 +607,12 @@ class FastKreaSampler:
         if unload_after:
             ENGINE.shutdown()
 
-        if not os.path.isfile(out_path):
-            raise FastKreaError(f"engine did not produce an image at {out_path}")
-        image = load_image_tensor(out_path)
-
         return {
             "ui": {
-                "images": [{"filename": filename, "subfolder": "", "type": "temp"}],
+                "images": ui_images,
                 "text": [status_line],
             },
-            "result": (image,),
+            "result": (concat_image_tensors(images),),
         }
 
 
@@ -600,6 +644,7 @@ class FastQwen21Sampler:
                 "ref_image_4": ("IMAGE",),
                 "mask": ("MASK",),
                 "mask_blur": ("INT", {"default": 1, "min": 0, "max": 8, "step": 1}),
+                "batch_size": ("INT", {"default": 1, "min": 1, "max": 16, "step": 1}),
             },
         }
 
@@ -629,6 +674,7 @@ class FastQwen21Sampler:
         ref_image_4=None,
         mask=None,
         mask_blur=1,
+        batch_size=1,
     ):
         if not str(prompt).strip():
             raise FastKreaError("prompt is empty")
@@ -643,14 +689,17 @@ class FastQwen21Sampler:
                 f"(checked {Path(default_model_dir()) / qwen21_dir} and {plugin_model_dir() / qwen21_dir})"
             )
 
+        n_batch = max(1, min(16, int(batch_size)))
         out_dir = temp_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
         run_tag = uuid.uuid4().hex[:12]
-        filename = f"fast_qwen21_{run_tag}.png"
-        out_path = str(out_dir / filename)
 
         ref_paths: List[str] = []
         mask_path = ""
+        images: List[Any] = []
+        ui_images: List[Dict[str, str]] = []
+        reply: Dict[str, Any] = {}
+        set_item, on_progress = make_batch_progress_callback(n_batch, 8)
         try:
             for idx, ref_img in enumerate((ref_image_1, ref_image_2, ref_image_3, ref_image_4), start=1):
                 if ref_img is not None:
@@ -672,30 +721,38 @@ class FastQwen21Sampler:
                     s = float(spec[1])
                     lora_list.append((str(spec[0]), s if is_side else s * eff_scale))
             t0 = time.time()
-            reply = ENGINE.generate_qwen21(
-                prompt=str(prompt),
-                out_path=out_path,
-                width=int(width),
-                height=int(height),
-                seed=int(seed),
-                qwen21_dir=str(Path(qdir).resolve()),
-                ref_images=ref_paths,
-                mask_path=mask_path,
-                mask_blur=int(mask_blur),
-                loras=lora_list,
-                lora_mode=str(lora_mode),
-                lora_scale=eff_scale if is_side else 1.0,
-                max_resident_blocks=int(max_resident_blocks),
-                tiled_vae={"auto": -1, "on": 1, "off": 0}[tiled_vae],
-                prompt_cache=bool(prompt_cache),
-                exe_hint=str(executable).strip(),
-                on_progress=make_progress_callback(8),
-            )
+            for b in range(n_batch):
+                set_item(b)
+                filename = f"fast_qwen21_{run_tag}.png" if n_batch == 1 else f"fast_qwen21_{run_tag}_{b}.png"
+                out_path = str(out_dir / filename)
+                reply = ENGINE.generate_qwen21(
+                    prompt=str(prompt),
+                    out_path=out_path,
+                    width=int(width),
+                    height=int(height),
+                    seed=int(seed) + b,
+                    qwen21_dir=str(Path(qdir).resolve()),
+                    ref_images=ref_paths,
+                    mask_path=mask_path,
+                    mask_blur=int(mask_blur),
+                    loras=lora_list,
+                    lora_mode=str(lora_mode),
+                    lora_scale=eff_scale if is_side else 1.0,
+                    max_resident_blocks=int(max_resident_blocks),
+                    tiled_vae={"auto": -1, "on": 1, "off": 0}[tiled_vae],
+                    prompt_cache=bool(prompt_cache),
+                    exe_hint=str(executable).strip(),
+                    on_progress=on_progress,
+                )
+                if not os.path.isfile(out_path):
+                    raise FastKreaError(f"Qwen-Image-2.1 did not produce an image at {out_path}")
+                images.append(load_image_tensor(out_path))
+                ui_images.append({"filename": filename, "subfolder": "", "type": "temp"})
             elapsed = time.time() - t0
             res_status = format_residency_status(ENGINE.ready_info(), reply)
             status_line = (
                 f"Qwen-Image-2.1 ({reply.get('mode', 'qwen21')}) generated "
-                f"{width}x{height} in {elapsed:.2f}s "
+                f"{n_batch}x {width}x{height} in {elapsed:.2f}s "
                 f"(refs={len(ref_paths)}, mask={bool(mask_path)}, loras={len(lora_list)}, "
                 f"lora_mode={lora_mode}, lora_scale={eff_scale:.2f}, {res_status})"
             )
@@ -707,15 +764,12 @@ class FastQwen21Sampler:
                 except OSError:
                     pass
 
-        if not os.path.isfile(out_path):
-            raise FastKreaError(f"Qwen-Image-2.1 did not produce an image at {out_path}")
-        image = load_image_tensor(out_path)
         return {
             "ui": {
-                "images": [{"filename": filename, "subfolder": "", "type": "temp"}],
+                "images": ui_images,
                 "text": [status_line],
             },
-            "result": (image,),
+            "result": (concat_image_tensors(images),),
         }
 
 
