@@ -1,6 +1,10 @@
-# fast-krea
+<p align="center">
+  <img src="docs/images/banner.png" alt="fast-krea — Zero-Python Native C++20 / CUDA Inference Engine for Krea-2 & Qwen-Image-2.1" width="100%">
+</p>
 
-[English](README.md) | [简体中文](README_ZH.md)
+<p align="center">
+  <a href="README.md">English</a> | <a href="README_ZH.md">简体中文</a>
+</p>
 
 **`fast-krea`** is a zero-Python, pure C++20/CUDA native inference engine for **Krea 2** (`Krea-2-Turbo` and `Krea-2-Raw`). Inspired by the standalone engineering philosophy and automatic weight streaming of [`nihui/h3-ncnn-vulkan`](https://github.com/nihui/h3-ncnn-vulkan), `fast-krea` is purpose-built for NVIDIA CUDA GPUs—leveraging **Blackwell (`sm_120`) native NVFP4 Tensor Cores**, **custom PTX Tensor Core FlashAttention-2**, **fused quantization kernels**, **CUDA Graph capture**, and **hybrid VRAM + Pinned-RAM async double-buffered weight streaming**.
 
