@@ -55,6 +55,45 @@ __device__ __forceinline__ __nv_bfloat162 fp8x2_e4m3_to_bf16x2(__nv_fp8x2_storag
 
 // High-bandwidth vectorized FP8 E4M3 -> BF16 conversion (16 elements per thread).
 // Note: Every finite FP8 E4M3 value is represented bit-exactly in BF16 (zero precision loss).
+// Fast online BF16 -> FP8 E4M3 quantization on GPU (used for 8B BF16 TE to eliminate WDDM PCIe spill).
+__global__ void quant_bf16_to_fp8_e4m3_scalar_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    float inv_scale,
+    size_t n_elems) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n_elems) return;
+    const float v = fminf(fmaxf(__bfloat162float(src[idx]) * inv_scale, -448.0f), 448.0f);
+    const __nv_fp8_e4m3 q(v);
+    dst[idx] = *reinterpret_cast<const uint8_t*>(&q);
+}
+
+__global__ void q3_reduce_amax_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    size_t n_elems,
+    unsigned int* __restrict__ amax_bits) {
+    float local_max = 0.0f;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_elems; i += stride) {
+        local_max = fmaxf(local_max, fabsf(__bfloat162float(src[i])));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+    }
+    __shared__ float smem[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) smem[warp] = local_max;
+    __syncthreads();
+    if (warp == 0) {
+        float t = (lane < 8) ? smem[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, off));
+        if (lane == 0) atomicMax(amax_bits, __float_as_uint(t));
+    }
+}
+
 __global__ void dequant_fp8_e4m3_to_bf16_vec16_kernel(
     const uint8_t* __restrict__ src,
     __nv_bfloat16* __restrict__ dst,
@@ -504,8 +543,12 @@ bool Qwen3TextEncoder::load(
         return false;
     }
     cfg_.intermediate_size = static_cast<int>(probe_gate->shape[0]);
-    cfg_.is_bf16 = (probe_q->dtype == DType::BF16);
-    const DType linear_dtype = cfg_.is_bf16 ? DType::BF16 : DType::F8_E4M3;
+    const bool file_is_bf16 = (probe_q->dtype == DType::BF16);
+    const DType linear_dtype = file_is_bf16 ? DType::BF16 : DType::F8_E4M3;
+    // Online BF16 -> FP8 E4M3 quantization for 8B BF16 TE so all 36 layers stay 100% resident in 16 GB VRAM
+    // (eliminates WDDM PCIe spilling: ~15.1 GiB -> ~7.55 GiB).
+    const bool online_fp8 = file_is_bf16 && (cfg_.hidden_size >= 4096);
+    cfg_.is_bf16 = file_is_bf16 && !online_fp8;
 
     embed_tokens_host_ = reinterpret_cast<const uint16_t*>(safetensors_.data_ptr(*embed_info));
     cpu_embed_bytes_ = static_cast<size_t>(embed_info->nbytes());
@@ -516,6 +559,9 @@ bool Qwen3TextEncoder::load(
         const uint8_t* host_ptr = nullptr;
         size_t gpu_offset = 0;
         size_t nbytes = 0;
+        bool quant_fp8 = false;
+        size_t numel = 0;
+        float* scale_out = nullptr;
     };
     std::vector<CopyItem> copy_plan;
     copy_plan.reserve(static_cast<size_t>(cfg_.num_layers_run) * 11);
@@ -551,10 +597,10 @@ bool Qwen3TextEncoder::load(
         return ti;
     };
 
-    auto schedule_gpu_copy = [&](const TensorInfo* ti) -> size_t {
+    auto schedule_gpu_copy = [&](const TensorInfo* ti, bool quant_fp8 = false, float* scale_out = nullptr) -> size_t {
         const size_t offset = total_gpu_bytes;
-        const size_t nbytes = static_cast<size_t>(ti->nbytes());
-        copy_plan.push_back(CopyItem{safetensors_.data_ptr(*ti), offset, nbytes});
+        const size_t nbytes = quant_fp8 ? static_cast<size_t>(ti->numel()) : static_cast<size_t>(ti->nbytes());
+        copy_plan.push_back(CopyItem{safetensors_.data_ptr(*ti), offset, nbytes, quant_fp8, static_cast<size_t>(ti->numel()), scale_out});
         total_gpu_bytes = align_up(offset + nbytes, kAlign);
         return offset;
     };
@@ -602,7 +648,7 @@ bool Qwen3TextEncoder::load(
             return false;
         }
 
-        if (!cfg_.is_bf16) {
+        if (!file_is_bf16) {
             if (!read_scalar_f32(pfx + "self_attn.q_proj.weight_scale", lo.q_s) ||
                 !read_scalar_f32(pfx + "self_attn.k_proj.weight_scale", lo.k_s) ||
                 !read_scalar_f32(pfx + "self_attn.v_proj.weight_scale", lo.v_s) ||
@@ -619,29 +665,77 @@ bool Qwen3TextEncoder::load(
         lo.post_ln  = schedule_gpu_copy(ti_po_ln);
         lo.q_norm   = schedule_gpu_copy(ti_q_nm);
         lo.k_norm   = schedule_gpu_copy(ti_k_nm);
-        lo.q_w      = schedule_gpu_copy(ti_q_w);
-        lo.k_w      = schedule_gpu_copy(ti_k_w);
-        lo.v_w      = schedule_gpu_copy(ti_v_w);
-        lo.o_w      = schedule_gpu_copy(ti_o_w);
-        lo.gate_w   = schedule_gpu_copy(ti_gate_w);
-        lo.up_w     = schedule_gpu_copy(ti_up_w);
-        lo.down_w   = schedule_gpu_copy(ti_down_w);
+        lo.q_w      = schedule_gpu_copy(ti_q_w,    online_fp8, &lo.q_s);
+        lo.k_w      = schedule_gpu_copy(ti_k_w,    online_fp8, &lo.k_s);
+        lo.v_w      = schedule_gpu_copy(ti_v_w,    online_fp8, &lo.v_s);
+        lo.o_w      = schedule_gpu_copy(ti_o_w,    online_fp8, &lo.o_s);
+        lo.gate_w   = schedule_gpu_copy(ti_gate_w, online_fp8, &lo.gate_s);
+        lo.up_w     = schedule_gpu_copy(ti_up_w,   online_fp8, &lo.up_s);
+        lo.down_w   = schedule_gpu_copy(ti_down_w, online_fp8, &lo.down_s);
     }
 
-    // 3. Allocate contiguous GPU weight buffer and upload all 35 layers
+    // 3. Allocate contiguous GPU weight buffer and upload all layers
     if (!check_cuda(cudaMalloc(&d_weights_, total_gpu_bytes), "Qwen3TextEncoder::load cudaMalloc weights", err_out)) {
         unload();
         return false;
     }
     weight_vram_bytes_ = total_gpu_bytes;
 
-    for (const auto& item : copy_plan) {
-        if (!check_cuda(cudaMemcpy(d_weights_ + item.gpu_offset, item.host_ptr, item.nbytes, cudaMemcpyHostToDevice),
-                        "Qwen3TextEncoder::load cudaMemcpy weight", err_out)) {
+    __nv_bfloat16* d_quant_tmp = nullptr;
+    unsigned int* d_amax_tmp = nullptr;
+    size_t quant_tmp_elems = 0;
+    if (online_fp8) {
+        for (const auto& item : copy_plan) {
+            if (item.quant_fp8) quant_tmp_elems = std::max(quant_tmp_elems, item.numel);
+        }
+        if (!check_cuda(cudaMalloc(&d_quant_tmp, quant_tmp_elems * sizeof(__nv_bfloat16)), "Qwen3TextEncoder online_fp8 tmp", err_out) ||
+            !check_cuda(cudaMalloc(&d_amax_tmp, sizeof(unsigned int)), "Qwen3TextEncoder online_fp8 amax", err_out)) {
+            if (d_quant_tmp) cudaFree(d_quant_tmp);
+            if (d_amax_tmp) cudaFree(d_amax_tmp);
             unload();
             return false;
         }
     }
+
+    for (const auto& item : copy_plan) {
+        if (!item.quant_fp8) {
+            if (!check_cuda(cudaMemcpy(d_weights_ + item.gpu_offset, item.host_ptr, item.nbytes, cudaMemcpyHostToDevice),
+                            "Qwen3TextEncoder::load cudaMemcpy weight", err_out)) {
+                if (d_quant_tmp) cudaFree(d_quant_tmp);
+                if (d_amax_tmp) cudaFree(d_amax_tmp);
+                unload();
+                return false;
+            }
+        } else {
+            const size_t src_bytes = item.numel * sizeof(__nv_bfloat16);
+            if (!check_cuda(cudaMemcpy(d_quant_tmp, item.host_ptr, src_bytes, cudaMemcpyHostToDevice),
+                            "Qwen3TextEncoder online_fp8 upload", err_out)) {
+                cudaFree(d_quant_tmp);
+                cudaFree(d_amax_tmp);
+                unload();
+                return false;
+            }
+            cudaMemset(d_amax_tmp, 0, sizeof(unsigned int));
+            constexpr int kThreads = 256;
+            const int red_blocks = static_cast<int>(std::min<size_t>((item.numel + kThreads - 1) / kThreads, 512ULL));
+            q3_reduce_amax_bf16_kernel<<<red_blocks, kThreads>>>(d_quant_tmp, item.numel, d_amax_tmp);
+            unsigned int amax_bits = 0;
+            cudaMemcpy(&amax_bits, d_amax_tmp, sizeof(unsigned int), cudaMemcpyDeviceToHost);
+            float amax = 0.0f;
+            std::memcpy(&amax, &amax_bits, sizeof(float));
+            const float scale = std::max(amax, 1e-8f) / 448.0f;
+            const float inv_scale = 1.0f / scale;
+            const int q_blocks = static_cast<int>((item.numel + kThreads - 1) / kThreads);
+            quant_bf16_to_fp8_e4m3_scalar_kernel<<<q_blocks, kThreads>>>(
+                d_quant_tmp, d_weights_ + item.gpu_offset, inv_scale, item.numel);
+            if (item.scale_out) *item.scale_out = scale;
+        }
+    }
+    if (d_quant_tmp) {
+        cudaDeviceSynchronize();
+        cudaFree(d_quant_tmp);
+    }
+    if (d_amax_tmp) cudaFree(d_amax_tmp);
 
     layers_.resize(cfg_.num_layers_run);
     for (int i = 0; i < cfg_.num_layers_run; ++i) {

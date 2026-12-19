@@ -976,8 +976,11 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
             if (!is_i2i) {
                 prompt_cache.put("qwen21|" + prompt, tokens_in, tokens_out, h_prompt_embeds.data(), emb_bytes);
             }
-            std::printf("[Stage 1/3] Qwen3-VL-8B BF16 (%s): load=%.1f ms, prefill=%.1f ms, tokens=%d->%d, free_vram=%.2f GiB\n",
-                is_i2i ? "multimodal" : "text", te_load_ms, te_run_ms, tokens_in, tokens_out, vram_free_gib());
+            std::printf("[Stage 1/3] Qwen3-VL-8B %s (%s): load=%.1f ms, prefill=%.1f ms, tokens=%d->%d, vram=%.2f GiB, free_vram=%.2f GiB\n",
+                encoder.config().is_bf16 ? "BF16" : "FP8",
+                is_i2i ? "multimodal" : "text", te_load_ms, te_run_ms, tokens_in, tokens_out,
+                static_cast<double>(encoder.weight_vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                vram_free_gib());
         }
 
         // Stage 2: Qwen-Image-2.1-Turbo 7B BF16 DiT (kept resident across --serve requests!)
