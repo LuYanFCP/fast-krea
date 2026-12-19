@@ -95,3 +95,7 @@ Passing `--dit models\qwen_image_2.1_turbo\Qwen-Image-2.1-Turbo-FP8.safetensors`
 - **Per-token FP8 activation quantization** eliminates outlier squashing (`15.16 dB -> 28.43 dB PSNR`) without `cudaMemset`/`atomicMax`.
 - **Fused QKV Split & SwiGLU epilogue (`LUY-17`)** folds `row_scale[m] * rel_scale[n]` directly into `q21_split_qkv_bf16_kernel` and `q21_swiglu_packed_bf16_kernel`, removing 64 kernel launches/step and 2 full HBM tensor roundtrips per block.
 - **Online FP8 Qwen3-VL-8B Text Encoder (`LUY-18`)** quantizes BF16 weights on load (`~12.9 GiB -> 6.47 GiB`), keeping all 36 layers resident on 16 GB VRAM (measured warm compute: `layers 1..35 = 187.5 ms`, `5.3 ms/layer`).
+
+### Visual Comparison (`1024×1024`, RTX 5080, `dskchan` Whale-Girl Prompt)
+
+![Qwen-Image-2.1-Turbo BF16 vs FP8 W8A8 TC](images/qwen21_dskchan_fp8_vs_bf16.png)

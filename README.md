@@ -98,6 +98,17 @@ models/
   --width 1024 --height 1024 --seed 42 `
   -p "dskchan, a (blue-haired whale girl:1.2) with fin-like ears and a whale tail, standing on a mirror-like salt lake under a starry night sky" `
   -o dskchan_q21_fp8.png
+```
+
+### Demo Showcase (`dskchan` Whale-Girl)
+
+**Krea-2 Latent Mask Inpainting + Prompt Weight + `--lora-mode side`** (`1024×1024`, `3.43 s` E2E, **`46.39 dB PSNR`** unmasked):
+![Krea-2 dskchan Inpainting Demo](docs/images/krea2_dskchan_inpaint_demo.png)
+
+**Qwen-Image-2.1-Turbo BF16 vs SM120 FP8 W8A8 Tensor Core** (`1024×1024`, `235.4 ms/step`, `7.18 GiB VRAM`):
+![Qwen-Image-2.1 dskchan BF16 vs FP8](docs/images/qwen21_dskchan_fp8_vs_bf16.png)
+
+```powershell
 
 # Interactive resident mode (load once, ~2s per prompt)
 .\build\fast-krea.exe --fp8-attn --interactive -o gen.png
