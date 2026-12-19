@@ -1325,6 +1325,19 @@ bool QwenImage21DitEngine::denoise_i2i(
 
     double step0_ms = 0.0;
     double decode_ms_sum = 0.0;
+    const int total_layers = cfg.num_layers;
+    const int first_stream = num_resident_blocks_;
+    const bool has_stream = (first_stream < total_layers);
+    int pending_ring_slot = -1;
+    int pending_ring_blk = -1;
+    int cur_gpu_slot = 0;
+
+    if (has_stream) {
+        host_ring_.reset_sequence();
+        // Pre-fill first streamed block immediately so it overlaps with Step 0's timestep/img_in + resident blocks.
+        pending_ring_slot = host_ring_.enqueue_fill(first_stream);
+        pending_ring_blk = first_stream;
+    }
 
     for (int step = 0; step < num_steps; ++step) {
         const auto ts0 = std::chrono::steady_clock::now();
@@ -1373,13 +1386,19 @@ bool QwenImage21DitEngine::denoise_i2i(
         const float* step_cos = is_prefill ? d_rope_cos_ : (d_rope_cos_ + static_cast<size_t>(prefix_len) * 64ULL);
         const float* step_sin = is_prefill ? d_rope_sin_ : (d_rope_sin_ + static_cast<size_t>(prefix_len) * 64ULL);
 
-        const int total_layers = cfg.num_layers;
-        const int first_stream = num_resident_blocks_;
-        int pending_ring_slot = -1;
-
-        if (first_stream < total_layers) {
-            host_ring_.reset_sequence();
-            pending_ring_slot = host_ring_.enqueue_fill(first_stream);
+        // Launch first streamed block H2D DMA *before* running resident blocks 0..first_stream-1
+        // so the entire DMA transfer hides behind ~400 ms of resident-block compute.
+        if (has_stream) {
+            const uint8_t* h_ptr = host_ring_.wait_ready(pending_ring_slot, first_stream);
+            if (!gpu_streamer_.prefetch_async(cur_gpu_slot, h_ptr, blk_layout_.total_bytes, err_out)) return false;
+            host_ring_.mark_dma_submitted(pending_ring_slot, gpu_streamer_.copy_stream());
+            if (first_stream + 1 < total_layers) {
+                pending_ring_slot = host_ring_.enqueue_fill(first_stream + 1);
+                pending_ring_blk = first_stream + 1;
+            } else {
+                pending_ring_slot = -1;
+                pending_ring_blk = -1;
+            }
         }
 
         // Resident blocks (0..first_stream-1):
@@ -1446,19 +1465,28 @@ bool QwenImage21DitEngine::denoise_i2i(
             }
         }
 
-        if (first_stream < total_layers) {
-            int cur_gpu_slot = 0;
-            const uint8_t* h_ptr = host_ring_.wait_ready(pending_ring_slot, first_stream);
-            if (!gpu_streamer_.prefetch_async(cur_gpu_slot, h_ptr, blk_layout_.total_bytes, err_out)) return false;
-            host_ring_.mark_dma_submitted(pending_ring_slot, gpu_streamer_.copy_stream());
-
+        if (has_stream) {
             for (int i = first_stream; i < total_layers; ++i) {
-                int next_gpu_slot = 1 - cur_gpu_slot;
+                const int next_gpu_slot = 1 - cur_gpu_slot;
+                // Wait for the already-enqueued (i + 1) CPU fill, kick its H2D DMA,
+                // and immediately enqueue (i + 2) — or Cross-Step Lookahead for step+1's first_stream!
                 if (i + 1 < total_layers) {
-                    int next_ring_slot = host_ring_.enqueue_fill(i + 1);
-                    const uint8_t* next_h = host_ring_.wait_ready(next_ring_slot, i + 1);
+                    const uint8_t* next_h = host_ring_.wait_ready(pending_ring_slot, i + 1);
                     if (!gpu_streamer_.prefetch_async(next_gpu_slot, next_h, blk_layout_.total_bytes, err_out)) return false;
-                    host_ring_.mark_dma_submitted(next_ring_slot, gpu_streamer_.copy_stream());
+                    host_ring_.mark_dma_submitted(pending_ring_slot, gpu_streamer_.copy_stream());
+                    if (i + 2 < total_layers) {
+                        pending_ring_slot = host_ring_.enqueue_fill(i + 2);
+                        pending_ring_blk = i + 2;
+                    } else if (step + 1 < num_steps) {
+                        pending_ring_slot = host_ring_.enqueue_fill(first_stream);
+                        pending_ring_blk = first_stream;
+                    } else {
+                        pending_ring_slot = -1;
+                        pending_ring_blk = -1;
+                    }
+                } else if (step + 1 < num_steps && pending_ring_blk != first_stream) {
+                    pending_ring_slot = host_ring_.enqueue_fill(first_stream);
+                    pending_ring_blk = first_stream;
                 }
 
                 const auto* d_blk = static_cast<const uint8_t*>(gpu_streamer_.acquire_for_compute(cur_gpu_slot, compute_stream_));
