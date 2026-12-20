@@ -1,5 +1,6 @@
 #include "fk/qwen35_encoder.h"
 
+#include "fk/cuda_ops.cuh"
 #include "fk/json_mini.h"
 #include "fk/safetensors.h"
 
@@ -27,16 +28,6 @@ inline bool check_cuda(cudaError_t err, const char* ctx, std::string* err_out) {
     if (err_out) {
         std::ostringstream oss;
         oss << ctx << ": " << cudaGetErrorName(err) << " (" << cudaGetErrorString(err) << ")";
-        *err_out = oss.str();
-    }
-    return false;
-}
-
-inline bool check_cublas(cublasStatus_t st, const char* ctx, std::string* err_out) {
-    if (st == CUBLAS_STATUS_SUCCESS) return true;
-    if (err_out) {
-        std::ostringstream oss;
-        oss << ctx << ": cublasStatus=" << static_cast<int>(st);
         *err_out = oss.str();
     }
     return false;
@@ -74,15 +65,6 @@ __global__ void q35_quant_bf16_to_fp8_kernel(
     float v = fminf(fmaxf(__bfloat162float(src[i]) * inv_scale, -448.0f), 448.0f);
     __nv_fp8_e4m3 q(v);
     dst[i] = *reinterpret_cast<const uint8_t*>(&q);
-}
-
-__global__ void q35_dequant_fp8_to_bf16_kernel(
-    const uint8_t* __restrict__ src, __nv_bfloat16* __restrict__ dst, float scale, size_t n) {
-    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    __nv_fp8_e4m3 q;
-    *reinterpret_cast<uint8_t*>(&q) = src[i];
-    dst[i] = __float2bfloat16(static_cast<float>(q) * scale);
 }
 
 // Zero-Centered RMSNorm: y = rmsnorm(x) * (1.0f + w) (for Qwen3.5 input/post/q/k/final norms)
@@ -156,19 +138,74 @@ __global__ void q35_conv1d_silu_kernel(
     y[idx] = __float2bfloat16(acc);
 }
 
+__global__ void q35_quant_act_rowwise_kernel(
+    const __nv_bfloat16* __restrict__ src, __nv_fp8_e4m3* __restrict__ dst,
+    float* __restrict__ row_scale_out, int K_div8) {
+    const int row = blockIdx.x;
+    const uint4* srow = reinterpret_cast<const uint4*>(src) + static_cast<size_t>(row) * K_div8;
+    uint2* drow = reinterpret_cast<uint2*>(dst) + static_cast<size_t>(row) * K_div8;
+    float amax = 0.0f;
+    for (int c = threadIdx.x; c < K_div8; c += blockDim.x) {
+        uint4 raw = srow[c];
+        __nv_bfloat16 v[8];
+        *reinterpret_cast<uint4*>(v) = raw;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) amax = fmaxf(amax, fabsf(__bfloat162float(v[k])));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    __shared__ float smem[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) smem[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float t = (lane < 8) ? smem[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, off));
+        if (lane == 0) smem[0] = fmaxf(t, 1e-8f);
+    }
+    __syncthreads();
+    const float row_amax = smem[0];
+    const float inv_s = 448.0f / row_amax;
+    if (threadIdx.x == 0) row_scale_out[row] = (row_amax / 448.0f) * 28672.0f;
+    for (int c = threadIdx.x; c < K_div8; c += blockDim.x) {
+        uint4 raw = srow[c];
+        __nv_bfloat16 v[8];
+        *reinterpret_cast<uint4*>(v) = raw;
+        uint8_t q[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float fv = fminf(fmaxf(__bfloat162float(v[k]) * inv_s, -448.0f), 448.0f);
+            __nv_fp8_e4m3 eq(fv);
+            q[k] = *reinterpret_cast<const uint8_t*>(&eq);
+        }
+        drow[c] = *reinterpret_cast<const uint2*>(q);
+    }
+}
+
+__global__ void q35_mul_row_scale_bf16_kernel(
+    __nv_bfloat16* __restrict__ y, const float* __restrict__ row_scale, int rows, int cols_div8) {
+    const size_t total = static_cast<size_t>(rows) * cols_div8;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int r = static_cast<int>(idx / cols_div8);
+    const float rs = row_scale[r];
+    uint4 raw = reinterpret_cast<const uint4*>(y)[idx];
+    __nv_bfloat16 v[8];
+    *reinterpret_cast<uint4*>(v) = raw;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] = __float2bfloat16(__bfloat162float(v[k]) * rs);
+    reinterpret_cast<uint4*>(y)[idx] = *reinterpret_cast<const uint4*>(v);
+}
+
 // Gated DeltaNet recurrent core (1 block per value head hv in [0..31], 128 threads, each thread owns dv = threadIdx.x)
-// State S[dk=128, dv=128] kept in global FP32 buffer [32, 128, 128] (only 2 MiB total -> hits L2 cache!).
-// qkv: [T, qk_dim*2 + v_dim] = [T, 8192]
-// a, b: [T, num_v_heads=32]
-// A_log, dt_bias: [32]
-// out: [T, num_v_heads, dv=128] BF16
+// State S[dk=128, dv=128] kept in 64 KiB dynamic Shared Memory (zero global traffic!).
 __global__ void q35_gated_deltanet_kernel(
     const __nv_bfloat16* __restrict__ qkv,
     const __nv_bfloat16* __restrict__ a_proj,
     const __nv_bfloat16* __restrict__ b_proj,
     const __nv_bfloat16* __restrict__ A_log,
     const __nv_bfloat16* __restrict__ dt_bias,
-    float* __restrict__ state_all, // [32, 128, 128]
     __nv_bfloat16* __restrict__ out,
     int T, int num_k_heads, int num_v_heads, int dk, int dv, float eps) {
     const int hv = blockIdx.x;
@@ -185,7 +222,7 @@ __global__ void q35_gated_deltanet_kernel(
     const float db_val = __bfloat162float(dt_bias[hv]);
     const float q_scale = rsqrtf(static_cast<float>(dk));
 
-    // Shared memory for normalized q_t, k_t
+    extern __shared__ float S[]; // [dk=128, dv=128] = 64 KiB in SMEM
     __shared__ float s_q[128];
     __shared__ float s_k[128];
     __shared__ float s_qnorm[128];
@@ -193,8 +230,6 @@ __global__ void q35_gated_deltanet_kernel(
     __shared__ float s_decay;
     __shared__ float s_beta;
 
-    // Zero initial state for this head in thread-local registers? No, global memory pointer:
-    float* S = state_all + static_cast<size_t>(hv) * dk * dv;
     for (int k = 0; k < dk; ++k) {
         S[k * dv + i_dv] = 0.0f;
     }
@@ -414,7 +449,8 @@ __global__ void q35_causal_gqa_gated_kernel(
 // ============================================================================
 
 struct LinWeight {
-    void* ptr = nullptr;    // __nv_bfloat16* or uint8_t* (FP8 E4M3)
+    void* ptr = nullptr;      // __nv_bfloat16* or uint8_t* (FP8 E4M3)
+    float* d_scale = nullptr; // device scalar FP32 weight scale (FP8 mode)
     float scale = 1.0f;
     int out_dim = 0;
     int in_dim = 0;
@@ -446,7 +482,7 @@ struct Qwen35Layer {
 
 struct Qwen35TextEncoder::Impl {
     Qwen35Config cfg;
-    cublasHandle_t cublas = nullptr;
+    CublasLtEngine cublas_lt;
     cudaStream_t stream = nullptr;
 
     // Keep embed_tokens on CPU mmap to save ~1.9 GiB VRAM!
@@ -462,16 +498,24 @@ struct Qwen35TextEncoder::Impl {
     __nv_bfloat16* final_norm = nullptr;
     __nv_bfloat16* d_deq_scratch = nullptr;
     size_t deq_scratch_elems = 0;
+    __nv_fp8_e4m3* d_fp8_act = nullptr;
+    float* d_row_scale = nullptr;
+    size_t act_cap_elems = 0;
+    size_t act_cap_rows = 0;
 
     bool loaded = false;
 
     void free_all() noexcept {
         for (void* p : allocs) if (p) cudaFree(p);
         allocs.clear();
-        d_deq_scratch = nullptr;
+        if (d_deq_scratch) { cudaFree(d_deq_scratch); d_deq_scratch = nullptr; }
+        if (d_fp8_act) { cudaFree(d_fp8_act); d_fp8_act = nullptr; }
+        if (d_row_scale) { cudaFree(d_row_scale); d_row_scale = nullptr; }
         deq_scratch_elems = 0;
+        act_cap_elems = 0;
+        act_cap_rows = 0;
         weight_bytes = 0;
-        if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
+        cublas_lt.destroy();
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
         key_to_shard.clear();
         loaded = false;
@@ -558,44 +602,57 @@ struct Qwen35TextEncoder::Impl {
         const float inv_scale = 1.0f / scale;
 
         uint8_t* d_fp8 = nullptr;
-        if (!check_cuda(cudaMalloc(&d_fp8, elems), name.c_str(), err_out)) return false;
+        float* d_scale = nullptr;
+        if (!check_cuda(cudaMalloc(&d_fp8, elems), name.c_str(), err_out) ||
+            !check_cuda(cudaMalloc(&d_scale, sizeof(float)), name.c_str(), err_out)) {
+            cudaFree(d_fp8); cudaFree(d_scale);
+            return false;
+        }
         q35_quant_bf16_to_fp8_kernel<<<static_cast<unsigned>((elems + 255) / 256), 256, 0, stream>>>(
             d_deq_scratch, d_fp8, inv_scale, elems);
+        cudaMemcpyAsync(d_scale, &scale, sizeof(float), cudaMemcpyHostToDevice, stream);
 
         allocs.push_back(d_fp8);
-        weight_bytes += elems;
+        allocs.push_back(d_scale);
+        weight_bytes += elems + sizeof(float);
         out.ptr = d_fp8;
+        out.d_scale = d_scale;
         out.is_fp8 = true;
         out.scale = scale;
         return true;
     }
 
-    // y[T, out] = x[T, in] @ w[out, in]^T
+    // Native SM120 FP8 W8A8 TC linear projection (zero full-weight dequantization!)
     bool linear(const __nv_bfloat16* x, const LinWeight& w, int T, __nv_bfloat16* y, std::string* err_out) {
-        const __nv_bfloat16* w_bf16 = nullptr;
-        if (w.is_fp8) {
-            const size_t elems = static_cast<size_t>(w.out_dim) * w.in_dim;
-            q35_dequant_fp8_to_bf16_kernel<<<static_cast<unsigned>((elems + 255) / 256), 256, 0, stream>>>(
-                reinterpret_cast<const uint8_t*>(w.ptr), d_deq_scratch, w.scale, elems);
-            w_bf16 = d_deq_scratch;
-        } else {
-            w_bf16 = reinterpret_cast<const __nv_bfloat16*>(w.ptr);
+        if (!w.is_fp8) {
+            return cublas_lt.gemm_bf16(T, w.out_dim, w.in_dim, x,
+                                       reinterpret_cast<const __nv_bfloat16*>(w.ptr),
+                                       y, 1.0f, 0.0f, nullptr, stream, err_out);
         }
-
-        const float alpha = 1.0f, beta = 0.0f;
-        // Row-major Y[T, N] = X[T, K] @ W[N, K]^T
-        // Col-major Y^T[N, T] = W[N, K]^T? Wait: in col-major W is [K, N], so W^T is [N, K].
-        // X in col-major is [K, T]. So Y^T[N, T] = W^T[N, K] @ X[K, T]!
-        cublasStatus_t st = cublasGemmEx(
-            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-            w.out_dim, T, w.in_dim,
-            &alpha,
-            w_bf16, CUDA_R_16BF, w.in_dim,
-            x, CUDA_R_16BF, w.in_dim,
-            &beta,
-            y, CUDA_R_16BF, w.out_dim,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        return check_cublas(st, "q35 linear", err_out);
+        const size_t act_elems = static_cast<size_t>(T) * w.in_dim;
+        if (act_elems > act_cap_elems) {
+            if (d_fp8_act) cudaFree(d_fp8_act);
+            if (!check_cuda(cudaMalloc(&d_fp8_act, act_elems), "q35 fp8 act", err_out)) return false;
+            act_cap_elems = act_elems;
+        }
+        if (static_cast<size_t>(T) > act_cap_rows) {
+            if (d_row_scale) cudaFree(d_row_scale);
+            if (!check_cuda(cudaMalloc(&d_row_scale, static_cast<size_t>(T) * sizeof(float)), "q35 row scale", err_out)) return false;
+            act_cap_rows = static_cast<size_t>(T);
+        }
+        q35_quant_act_rowwise_kernel<<<T, 256, 0, stream>>>(x, d_fp8_act, d_row_scale, w.in_dim >> 3);
+        if (!cublas_lt.gemm_fp8_e4m3(T, w.out_dim, w.in_dim,
+                                     d_fp8_act,
+                                     reinterpret_cast<const __nv_fp8_e4m3*>(w.ptr),
+                                     nullptr, w.d_scale,
+                                     y, 1.0f / 28672.0f, stream, err_out)) {
+            return false;
+        }
+        const int cols_div8 = w.out_dim >> 3;
+        const size_t total_vec = static_cast<size_t>(T) * cols_div8;
+        q35_mul_row_scale_bf16_kernel<<<static_cast<unsigned>((total_vec + 255) / 256), 256, 0, stream>>>(
+            y, d_row_scale, T, cols_div8);
+        return true;
     }
 };
 
@@ -619,9 +676,24 @@ bool Qwen35TextEncoder::load(const std::string& text_encoder_dir, bool online_fp
         }
     }
 
+    // WDDM VRAM safety check before loading 9B TE
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        const double free_gib = static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0);
+        const double need_gib = online_fp8 ? 6.8 : 13.5;
+        if (free_gib < need_gib) {
+            if (err_out) {
+                std::ostringstream oss;
+                oss << "Qwen35TextEncoder: insufficient free VRAM (" << free_gib << " GiB < " << need_gib << " GiB needed)";
+                *err_out = oss.str();
+            }
+            return false;
+        }
+    }
+
     if (!check_cuda(cudaStreamCreate(&impl_->stream), "q35 stream", err_out)) return false;
-    if (!check_cublas(cublasCreate(&impl_->cublas), "q35 cublas", err_out)) return false;
-    cublasSetStream(impl_->cublas, impl_->stream);
+    if (!impl_->cublas_lt.init(CublasLtEngine::kDefaultWorkspaceBytes, err_out)) return false;
+    cudaFuncSetAttribute(q35_gated_deltanet_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
 
     for (int i = 0; i < impl_->cfg.num_hidden_layers; ++i) {
         std::string pfx = "language_model.layers." + std::to_string(i) + ".";
@@ -656,6 +728,11 @@ bool Qwen35TextEncoder::load(const std::string& text_encoder_dir, bool online_fp
     }
 
     if (!impl_->upload_bf16("language_model.norm.weight", impl_->final_norm, err_out)) return false;
+    if (impl_->d_deq_scratch) {
+        cudaFree(impl_->d_deq_scratch);
+        impl_->d_deq_scratch = nullptr;
+        impl_->deq_scratch_elems = 0;
+    }
     cudaStreamSynchronize(impl_->stream);
     impl_->loaded = true;
     return true;
@@ -705,7 +782,6 @@ bool Qwen35TextEncoder::encode(
     __nv_bfloat16 *d_gdn_out = nullptr, *d_attn_out = nullptr;
     __nv_bfloat16 *d_qg = nullptr, *d_q = nullptr, *d_gate = nullptr, *d_k = nullptr, *d_v = nullptr;
     __nv_bfloat16 *d_mlp_g = nullptr, *d_mlp_u = nullptr, *d_mlp_o = nullptr;
-    float* d_state = nullptr;
 
     auto cleanup = [&]() {
         cudaFree(d_x); cudaFree(d_xn);
@@ -713,14 +789,11 @@ bool Qwen35TextEncoder::encode(
         cudaFree(d_gdn_out); cudaFree(d_attn_out);
         cudaFree(d_qg); cudaFree(d_q); cudaFree(d_gate); cudaFree(d_k); cudaFree(d_v);
         cudaFree(d_mlp_g); cudaFree(d_mlp_u); cudaFree(d_mlp_o);
-        cudaFree(d_state);
     };
 
     const size_t TD = static_cast<size_t>(T) * D;
     const size_t TI = static_cast<size_t>(T) * I;
     const size_t TC = static_cast<size_t>(T) * conv_dim;
-    const size_t state_elems = static_cast<size_t>(impl_->cfg.linear_num_value_heads) *
-                               impl_->cfg.linear_key_head_dim * impl_->cfg.linear_value_head_dim;
 
     if (!check_cuda(cudaMalloc(&d_x, TD * 2), "q35 d_x", err_out) ||
         !check_cuda(cudaMalloc(&d_xn, TD * 2), "q35 d_xn", err_out) ||
@@ -738,8 +811,7 @@ bool Qwen35TextEncoder::encode(
         !check_cuda(cudaMalloc(&d_v, static_cast<size_t>(T) * 1024 * 2), "q35 d_v", err_out) ||
         !check_cuda(cudaMalloc(&d_mlp_g, TI * 2), "q35 d_mlp_g", err_out) ||
         !check_cuda(cudaMalloc(&d_mlp_u, TI * 2), "q35 d_mlp_u", err_out) ||
-        !check_cuda(cudaMalloc(&d_mlp_o, TD * 2), "q35 d_mlp_o", err_out) ||
-        !check_cuda(cudaMalloc(&d_state, state_elems * sizeof(float)), "q35 d_state", err_out)) {
+        !check_cuda(cudaMalloc(&d_mlp_o, TD * 2), "q35 d_mlp_o", err_out)) {
         cleanup();
         return false;
     }
@@ -760,8 +832,8 @@ bool Qwen35TextEncoder::encode(
             }
             q35_conv1d_silu_kernel<<<static_cast<unsigned>((TC + 255) / 256), 256, 0, impl_->stream>>>(
                 d_qkv, L.conv1d_w, d_qkv_c, T, conv_dim, impl_->cfg.linear_conv_kernel_dim);
-            q35_gated_deltanet_kernel<<<impl_->cfg.linear_num_value_heads, impl_->cfg.linear_value_head_dim, 0, impl_->stream>>>(
-                d_qkv_c, d_a, d_b, L.A_log, L.dt_bias, d_state, d_gdn_out,
+            q35_gated_deltanet_kernel<<<impl_->cfg.linear_num_value_heads, impl_->cfg.linear_value_head_dim, 65536, impl_->stream>>>(
+                d_qkv_c, d_a, d_b, L.A_log, L.dt_bias, d_gdn_out,
                 T, impl_->cfg.linear_num_key_heads, impl_->cfg.linear_num_value_heads,
                 impl_->cfg.linear_key_head_dim, impl_->cfg.linear_value_head_dim, impl_->cfg.rms_norm_eps);
             q35_rmsnorm_gated_kernel<<<T * impl_->cfg.linear_num_value_heads, impl_->cfg.linear_value_head_dim, 0, impl_->stream>>>(
