@@ -45,6 +45,8 @@ struct MossSampleConfig {
     int max_resident_blocks = -1; // -1 = auto from WddmVramBudget
     bool fp8_attn = false;
     uint64_t seed = 42;
+    void (*on_step)(int step, int total_steps, void* user) = nullptr;
+    void* on_step_user = nullptr;
 };
 
 struct MossSchedule {

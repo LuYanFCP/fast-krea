@@ -1112,6 +1112,9 @@ bool MossDitEngine::sample(
                 latents_out[i] += dt * h_vel_pos[i];
             }
         }
+        if (scfg.on_step) {
+            scfg.on_step(step + 1, num_steps, scfg.on_step_user);
+        }
     }
 
     cleanup();
