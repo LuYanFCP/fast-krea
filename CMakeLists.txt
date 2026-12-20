@@ -82,6 +82,10 @@ add_library(fast_krea_core STATIC
     src/qwen_vae.cu
     src/qwen_vae_enc.cu
     src/qwen21_vae.cu
+    src/flux2_vae.cu
+    src/qwen35_encoder.cu
+    src/moss_dit.cpp
+    src/moss_dit_cuda.cu
     src/image_io.cpp
     src/png_writer.cpp
 )

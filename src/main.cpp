@@ -1,8 +1,10 @@
+#include "fk/flux2_vae.h"
 #include "fk/image_io.h"
 #include "fk/json_mini.h"
 #include "fk/krea2_dit.h"
 #include "fk/lora.h"
 #include "fk/memory.h"
+#include "fk/moss_dit.h"
 #include "fk/png_writer.h"
 #include "fk/prompt_weight.h"
 #include "fk/qwen21_dit.h"
@@ -10,6 +12,7 @@
 #include "fk/qwen3_encoder.h"
 #include "fk/qwen3_tokenizer.h"
 #include "fk/qwen3_vision.h"
+#include "fk/qwen35_encoder.h"
 #include "fk/qwen_vae.h"
 #include "fk/safetensors.h"
 
@@ -410,9 +413,9 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             const char* v = need(a.c_str());
             if (!v) return false;
             std::string m = v;
-            if (m == "krea2" || m == "qwen21") opt.model_type = m;
+            if (m == "krea2" || m == "qwen21" || m == "moss") opt.model_type = m;
             else {
-                std::fprintf(stderr, "Invalid --model '%s' (expected 'krea2' or 'qwen21')\n", v);
+                std::fprintf(stderr, "Invalid --model '%s' (expected 'krea2', 'qwen21', or 'moss')\n", v);
                 return false;
             }
         } else if (a == "--ref-image") {
@@ -492,6 +495,12 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         if (opt.dit_path.empty()) opt.dit_path = (base / "transformer").string();
         if (opt.te_path.empty()) opt.te_path = (base / "text_encoder" / "model.safetensors").string();
         if (opt.tokenizer_dir.empty()) opt.tokenizer_dir = (base / "processor").string();
+        if (opt.vae_path.empty()) opt.vae_path = (base / "vae" / "diffusion_pytorch_model.safetensors").string();
+    } else if (opt.model_type == "moss") {
+        const fs::path base = fs::path(opt.model_dir) / "moss_image_sft";
+        if (opt.dit_path.empty()) opt.dit_path = (base / "transformer").string();
+        if (opt.te_path.empty()) opt.te_path = (base / "text_encoder").string();
+        if (opt.tokenizer_dir.empty()) opt.tokenizer_dir = (base / "tokenizer").string();
         if (opt.vae_path.empty()) opt.vae_path = (base / "vae" / "diffusion_pytorch_model.safetensors").string();
     } else {
         if (opt.dit_path.empty()) {
@@ -1271,6 +1280,125 @@ int run_qwen21_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
 
 } // namespace
 
+int run_moss_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
+    const std::string prompt = opt.prompts.empty() ? "" : opt.prompts[0];
+    const float cfg_scale = (opt.cfg_scale > 0.0f) ? opt.cfg_scale : 3.0f;
+    const int steps = (opt.steps > 0) ? opt.steps : 50;
+    const int h_lat = opt.height / 16;
+    const int w_lat = opt.width / 16;
+
+    std::printf("================================================================\n");
+    std::printf("  fast-krea — Native CUDA MOSS-Image-SFT Engine\n");
+    std::printf("  GPU: %s (SM %d.%d) | Resolution: %dx%d | Steps: %d | CFG: %.2f | Seed: %llu\n",
+                prop.name, prop.major, prop.minor, opt.width, opt.height, steps, cfg_scale,
+                static_cast<unsigned long long>(opt.seed));
+    std::printf("================================================================\n");
+
+    std::string err;
+    fk::Qwen3Tokenizer tok;
+    if (!tok.load(opt.tokenizer_dir, &err)) {
+        std::fprintf(stderr, "Failed to load MOSS tokenizer (%s): %s\n", opt.tokenizer_dir.c_str(), err.c_str());
+        return 1;
+    }
+
+    auto format_moss_prompt = [](const std::string& p) {
+        return std::string("<|im_start|>user\n") + p + "<|im_end|>\n<|im_start|>assistant\n<think>\n";
+    };
+    std::vector<int32_t> pos_ids = tok.encode(format_moss_prompt(prompt));
+    std::vector<int32_t> neg_ids = tok.encode(format_moss_prompt(opt.neg_prompt));
+    std::printf("  Tokens: pos=%zu, neg=%zu\n", pos_ids.size(), neg_ids.size());
+
+    // Stage 1: Qwen3.5-9B Text Encoder (online FP8 E4M3 resident in 16 GB VRAM)
+    const auto t_total0 = std::chrono::steady_clock::now();
+    std::vector<float> pos_emb, neg_emb;
+    {
+        fk::Qwen35TextEncoder te;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!te.load(opt.te_path, /*online_fp8=*/true, &err)) {
+            std::fprintf(stderr, "Failed to load Qwen3.5-9B TE: %s\n", err.c_str());
+            return 1;
+        }
+        const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        fk::Qwen35EncodeStats st_pos{}, st_neg{};
+        if (!te.encode(pos_ids, pos_emb, &st_pos, &err)) {
+            std::fprintf(stderr, "Qwen3.5-9B encode pos failed: %s\n", err.c_str());
+            return 1;
+        }
+        if (cfg_scale != 1.0f && !te.encode(neg_ids, neg_emb, &st_neg, &err)) {
+            std::fprintf(stderr, "Qwen3.5-9B encode neg failed: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("  [Stage 1] Qwen3.5-9B (FP8): load=%.1f ms | pos=%.1f ms | neg=%.1f ms | vram=%.2f GiB\n",
+                    load_ms, st_pos.encode_ms, st_neg.encode_ms,
+                    static_cast<double>(st_pos.peak_vram_bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    // Stage 2: MOSS-Image 5B DiT (42 layers BF16 resident)
+    std::vector<float> latents_out;
+    {
+        const size_t lat_elems = static_cast<size_t>(128) * h_lat * w_lat;
+        std::vector<float> init_lat(lat_elems);
+        std::mt19937_64 rng(opt.seed);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        for (size_t i = 0; i < lat_elems; ++i) init_lat[i] = dist(rng);
+
+        fk::MossDitEngine dit;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!dit.load(opt.dit_path, {}, opt.max_resident_blocks, &err)) {
+            std::fprintf(stderr, "Failed to load MOSS DiT: %s\n", err.c_str());
+            return 1;
+        }
+        const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+        fk::MossSampleConfig scfg;
+        scfg.width = opt.width;
+        scfg.height = opt.height;
+        scfg.steps = steps;
+        scfg.guidance_scale = cfg_scale;
+        scfg.seed = opt.seed;
+
+        fk::MossDitRunStats dst{};
+        if (!dit.sample(init_lat.data(), h_lat, w_lat,
+                        pos_emb.data(), static_cast<int>(pos_ids.size()),
+                        cfg_scale != 1.0f ? neg_emb.data() : nullptr, static_cast<int>(neg_ids.size()),
+                        scfg, latents_out, &dst, &err)) {
+            std::fprintf(stderr, "MOSS DiT sample failed: %s\n", err.c_str());
+            return 1;
+        }
+        int nans = 0;
+        double sum = 0.0, sq = 0.0;
+        for (float v : latents_out) {
+            if (!std::isfinite(v)) ++nans;
+            else { sum += v; sq += static_cast<double>(v) * v; }
+        }
+        const double mean = latents_out.empty() ? 0.0 : sum / static_cast<double>(latents_out.size());
+        const double stdv = latents_out.empty() ? 0.0 : std::sqrt(std::max(0.0, sq / static_cast<double>(latents_out.size()) - mean * mean));
+        std::printf("  [Stage 2] MOSS 5B DiT (BF16): load=%.1f ms | denoise=%.1f ms (%.1f ms/step) | vram=%.2f GiB | lat mean=%.3f std=%.3f nan=%d\n",
+                    load_ms, dst.denoise_ms, dst.step_avg_ms,
+                    static_cast<double>(dst.peak_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    mean, stdv, nans);
+    }
+
+    // Stage 3: FLUX.2 VAE Decoder
+    {
+        fk::Flux2VaeDecoder vae;
+        if (!vae.load(opt.vae_path, &err)) {
+            std::fprintf(stderr, "Failed to load FLUX.2 VAE: %s\n", err.c_str());
+            return 1;
+        }
+        fk::Flux2VaeDecodeStats vst{};
+        if (!vae.decode_to_png(latents_out.data(), h_lat, w_lat, opt.output_path, {}, &vst, &err)) {
+            std::fprintf(stderr, "FLUX.2 VAE decode failed: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("  [Stage 3] FLUX.2 VAE (FP32): decode=%.1f ms -> %s\n", vst.total_ms, opt.output_path.c_str());
+    }
+
+    const double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_total0).count();
+    std::printf("  TOTAL END-TO-END: %.2f s\n", total_s);
+    return 0;
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
@@ -1306,6 +1434,9 @@ int main(int argc, char** argv) {
 
     if (opt.model_type == "qwen21") {
         return run_qwen21_t2i(opt, prop);
+    }
+    if (opt.model_type == "moss") {
+        return run_moss_t2i(opt, prop);
     }
 
     // Peek DiT safetensors header (<1 ms mmap) to auto-detect NVFP4 / FP8_E4M3 / BF16
