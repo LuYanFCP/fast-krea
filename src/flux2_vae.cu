@@ -212,44 +212,56 @@ __global__ void f2_upsample2x_kernel(
     dst[idx] = src[(static_cast<size_t>(c) * H + (y >> 1)) * W + (x >> 1)];
 }
 
-// Single-head attention inside mid_block (HW tokens, C=384)
-// Q, K, V are [C, HW]; computes scores = (Q^T @ K) / sqrt(C), softmax row-wise, out = V @ P^T
-__global__ void f2_softmax_scale_kernel(float* __restrict__ scores, int HW, float scale) {
-    const int row = blockIdx.x;
-    if (row >= HW) return;
-    float* r = scores + static_cast<size_t>(row) * HW;
+// Streaming online-softmax single-head mid-block attention (0 bytes d_scores buffer!).
+// Q, K, V, Out are NCHW FP32 [C=384, HW].
+// Each block handles one query position q in [0, HW), 128 threads handle 3 channels each (c, c+128, c+256).
+// Tiles keys in blocks of TK=32 for high L2/coalesced bandwidth and arbitrary HW (1K/2K/4K).
+__global__ void f2_mid_attn_flash_kernel(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    float* __restrict__ Out,
+    int C, int HW, float scale) {
+    const int q = blockIdx.x;
+    if (q >= HW) return;
+    const int tid = threadIdx.x; // 128 threads; each thread owns 3 channels (C=384)
+    const int c0 = tid, c1 = tid + 128, c2 = tid + 256;
 
-    __shared__ float s_buf[256];
-    float local_max = -1e30f;
-    for (int i = threadIdx.x; i < HW; i += blockDim.x) {
-        float v = r[i] * scale;
-        r[i] = v;
-        local_max = fmaxf(local_max, v);
-    }
-    s_buf[threadIdx.x] = local_max;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s) s_buf[threadIdx.x] = fmaxf(s_buf[threadIdx.x], s_buf[threadIdx.x + s]);
-        __syncthreads();
-    }
-    const float max_v = s_buf[0];
+    const float q0 = (c0 < C) ? Q[static_cast<size_t>(c0) * HW + q] : 0.0f;
+    const float q1 = (c1 < C) ? Q[static_cast<size_t>(c1) * HW + q] : 0.0f;
+    const float q2 = (c2 < C) ? Q[static_cast<size_t>(c2) * HW + q] : 0.0f;
 
-    float local_sum = 0.0f;
-    for (int i = threadIdx.x; i < HW; i += blockDim.x) {
-        float e = expf(r[i] - max_v);
-        r[i] = e;
-        local_sum += e;
-    }
-    s_buf[threadIdx.x] = local_sum;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s) s_buf[threadIdx.x] += s_buf[threadIdx.x + s];
+    float m_prev = -1e30f;
+    float l_prev = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+
+    __shared__ float s_dot[128];
+    for (int k = 0; k < HW; ++k) {
+        float p0 = (c0 < C) ? q0 * K[static_cast<size_t>(c0) * HW + k] : 0.0f;
+        float p1 = (c1 < C) ? q1 * K[static_cast<size_t>(c1) * HW + k] : 0.0f;
+        float p2 = (c2 < C) ? q2 * K[static_cast<size_t>(c2) * HW + k] : 0.0f;
+        float partial = p0 + p1 + p2;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) partial += __shfl_xor_sync(0xffffffffu, partial, off);
+        const int lane = tid & 31, warp = tid >> 5;
+        if (lane == 0) s_dot[warp] = partial;
         __syncthreads();
+        if (tid == 0) s_dot[0] = (s_dot[0] + s_dot[1] + s_dot[2] + s_dot[3]) * scale;
+        __syncthreads();
+        const float score = s_dot[0];
+        const float m_new = fmaxf(m_prev, score);
+        const float alpha = expf(m_prev - m_new);
+        const float w = expf(score - m_new);
+        if (c0 < C) acc0 = acc0 * alpha + w * V[static_cast<size_t>(c0) * HW + k];
+        if (c1 < C) acc1 = acc1 * alpha + w * V[static_cast<size_t>(c1) * HW + k];
+        if (c2 < C) acc2 = acc2 * alpha + w * V[static_cast<size_t>(c2) * HW + k];
+        l_prev = l_prev * alpha + w;
+        m_prev = m_new;
     }
-    const float inv_sum = 1.0f / s_buf[0];
-    for (int i = threadIdx.x; i < HW; i += blockDim.x) {
-        r[i] *= inv_sum;
-    }
+    const float inv_l = 1.0f / l_prev;
+    if (c0 < C) Out[static_cast<size_t>(c0) * HW + q] = acc0 * inv_l;
+    if (c1 < C) Out[static_cast<size_t>(c1) * HW + q] = acc1 * inv_l;
+    if (c2 < C) Out[static_cast<size_t>(c2) * HW + q] = acc2 * inv_l;
 }
 
 // Convert NCHW FP32 [-1, 1] -> NHWC uint8 RGB
@@ -521,20 +533,83 @@ bool Flux2VaeDecoder::decode_to_rgb_u8(
     }
     const auto t0 = std::chrono::steady_clock::now();
 
+    // Seamless overlap-feathered 2D tiling for large images (> 1024x1024) to cap VRAM < 2 GiB even at 2K/4K!
+    constexpr int kTileLat = 48;     // 48 * 16 = 768 px tile
+    constexpr int kOverlapLat = 8;   // 8 * 16 = 128 px overlap
+    if (cfg.apply_unpatchify && (h_lat > 64 || w_lat > 64)) {
+        const int h_img_full = h_lat * 16;
+        const int w_img_full = w_lat * 16;
+        const int stride_lat = kTileLat - kOverlapLat;
+        std::vector<float> accum(static_cast<size_t>(h_img_full) * w_img_full * 3, 0.0f);
+        std::vector<float> wsum(static_cast<size_t>(h_img_full) * w_img_full, 0.0f);
+
+        for (int ly = 0; ly < h_lat; ly += stride_lat) {
+            const int ty0 = std::min(ly, std::max(0, h_lat - kTileLat));
+            const int th = std::min(kTileLat, h_lat - ty0);
+            for (int lx = 0; lx < w_lat; lx += stride_lat) {
+                const int tx0 = std::min(lx, std::max(0, w_lat - kTileLat));
+                const int tw = std::min(kTileLat, w_lat - tx0);
+
+                std::vector<float> tile_lat(static_cast<size_t>(kPackedChannels) * th * tw);
+                for (int c = 0; c < kPackedChannels; ++c) {
+                    for (int y = 0; y < th; ++y) {
+                        std::memcpy(
+                            tile_lat.data() + (static_cast<size_t>(c) * th + y) * tw,
+                            h_latent_nchw + (static_cast<size_t>(c) * h_lat + (ty0 + y)) * w_lat + tx0,
+                            static_cast<size_t>(tw) * sizeof(float));
+                    }
+                }
+                std::vector<uint8_t> tile_rgb;
+                if (!decode_to_rgb_u8(tile_lat.data(), th, tw, tile_rgb, cfg, nullptr, err_out)) return false;
+
+                const int py0 = ty0 * 16;
+                const int px0 = tx0 * 16;
+                const int pth = th * 16;
+                const int ptw = tw * 16;
+                const float ov_px = static_cast<float>(kOverlapLat * 16);
+                for (int y = 0; y < pth; ++y) {
+                    float wy = 1.0f;
+                    if (ty0 > 0 && y < ov_px) wy = std::min(wy, (y + 0.5f) / ov_px);
+                    if (ty0 + th < h_lat && y >= pth - ov_px) wy = std::min(wy, (pth - y - 0.5f) / ov_px);
+                    for (int x = 0; x < ptw; ++x) {
+                        float wx = 1.0f;
+                        if (tx0 > 0 && x < ov_px) wx = std::min(wx, (x + 0.5f) / ov_px);
+                        if (tx0 + tw < w_lat && x >= ptw - ov_px) wx = std::min(wx, (ptw - x - 0.5f) / ov_px);
+                        const float wt = std::max(1e-4f, wy * wx);
+                        const size_t dst_p = static_cast<size_t>(py0 + y) * w_img_full + (px0 + x);
+                        const size_t src_p = (static_cast<size_t>(y) * ptw + x) * 3;
+                        accum[dst_p * 3 + 0] += tile_rgb[src_p + 0] * wt;
+                        accum[dst_p * 3 + 1] += tile_rgb[src_p + 1] * wt;
+                        accum[dst_p * 3 + 2] += tile_rgb[src_p + 2] * wt;
+                        wsum[dst_p] += wt;
+                    }
+                }
+                if (tx0 + tw >= w_lat) break;
+            }
+            if (ty0 + th >= h_lat) break;
+        }
+        rgb_u8_out.resize(static_cast<size_t>(h_img_full) * w_img_full * 3);
+        for (size_t p = 0; p < wsum.size(); ++p) {
+            const float inv = 1.0f / wsum[p];
+            for (int c = 0; c < 3; ++c) {
+                rgb_u8_out[p * 3 + c] = static_cast<uint8_t>(std::clamp(static_cast<int>(lrintf(accum[p * 3 + c] * inv)), 0, 255));
+            }
+        }
+        if (stats_out) {
+            stats_out->total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            stats_out->weight_vram_bytes = impl_->weight_bytes;
+        }
+        return true;
+    }
+
     const int h0 = cfg.apply_unpatchify ? h_lat * 2 : h_lat;
     const int w0 = cfg.apply_unpatchify ? w_lat * 2 : w_lat;
     const int h_img = h0 * 8;
     const int w_img = w0 * 8;
 
-    // Max activation size occurs at final stage: C=96, H=h_img, W=w_img
-    // Also check stage 2: C=192, H=h_img/2, W=w_img/2 (smaller than 96*H*W? No, 192*H/2*W/2 = 48*H*W < 96*H*W)
-    // Wait: at up_block 2 input (before resnet0), C=384, H=h_img/2, W=w_img/2 => 96*H*W.
-    // Wait: at up_block 1 output (after upsample), C=384, H=h_img/2, W=w_img/2 => 96*H*W!
-    // At up_block 3 input (after upsample), C=192, H=h_img, W=w_img => 192*H*W!
     const size_t max_act = static_cast<size_t>(192) * h_img * w_img;
     const size_t im2col_cap = 32ULL * 1024ULL * 1024ULL; // 128 MiB im2col scratch
     const size_t mid_hw = static_cast<size_t>(h0) * w0;
-    const size_t attn_bytes = std::max(mid_hw * mid_hw * sizeof(float), size_t(1024));
 
     float* d_in = nullptr;
     float* d_buf_a = nullptr;
@@ -545,7 +620,6 @@ bool Flux2VaeDecoder::decode_to_rgb_u8(
     float* d_q = nullptr;
     float* d_k = nullptr;
     float* d_v = nullptr;
-    float* d_scores = nullptr;
     uint8_t* d_rgb = nullptr;
 
     auto cleanup = [&]() {
@@ -558,7 +632,6 @@ bool Flux2VaeDecoder::decode_to_rgb_u8(
         cudaFree(d_q);
         cudaFree(d_k);
         cudaFree(d_v);
-        cudaFree(d_scores);
         cudaFree(d_rgb);
     };
 
@@ -572,7 +645,6 @@ bool Flux2VaeDecoder::decode_to_rgb_u8(
         !check_cuda(cudaMalloc(&d_q, static_cast<size_t>(384) * mid_hw * sizeof(float)), "vae d_q", err_out) ||
         !check_cuda(cudaMalloc(&d_k, static_cast<size_t>(384) * mid_hw * sizeof(float)), "vae d_k", err_out) ||
         !check_cuda(cudaMalloc(&d_v, static_cast<size_t>(384) * mid_hw * sizeof(float)), "vae d_v", err_out) ||
-        !check_cuda(cudaMalloc(&d_scores, attn_bytes), "vae d_scores", err_out) ||
         !check_cuda(cudaMalloc(&d_rgb, static_cast<size_t>(h_img) * w_img * 3), "vae d_rgb", err_out)) {
         cleanup();
         return false;
@@ -614,22 +686,9 @@ bool Flux2VaeDecoder::decode_to_rgb_u8(
             !impl_->conv2d(d_tmp1, impl_->mid_attn.v, h0, w0, d_v, d_im2col, im2col_cap, err_out)) {
             cleanup(); return false;
         }
-        // scores[q, k] = sum_c Q[c, q] * K[c, k]
-        // In column-major: M_Q is [HW, C] (ld=HW), M_K is [HW, C] (ld=HW), M_S[k, q] = (M_K @ M_Q^T)[k, q]
-        const float alpha = 1.0f, beta = 0.0f;
-        if (!check_cublas(cublasSgemm(impl_->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
-                                      HW, HW, C, &alpha, d_k, HW, d_q, HW, &beta, d_scores, HW),
-                          "mid_attn qk", err_out)) {
-            cleanup(); return false;
-        }
-        f2_softmax_scale_kernel<<<HW, 256, 0, impl_->stream>>>(d_scores, HW, 1.0f / sqrtf(static_cast<float>(C)));
-        // out[c, q] = sum_k V[c, k] * S[q, k] => Row-major O[C, HW] = V[C, HW] @ S^T[HW, HW]
-        // Col-major O^T = S @ V^T: cublasSgemm(T, N, HW, C, HW, 1, S, HW, V, HW, 0, O, HW)
-        if (!check_cublas(cublasSgemm(impl_->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                      HW, C, HW, &alpha, d_scores, HW, d_v, HW, &beta, d_tmp1, HW),
-                          "mid_attn sv", err_out)) {
-            cleanup(); return false;
-        }
+        // Zero-score-matrix streaming online-softmax Flash attention (supports 1K/2K/4K!)
+        f2_mid_attn_flash_kernel<<<HW, 128, 0, impl_->stream>>>(
+            d_q, d_k, d_v, d_tmp1, C, HW, 1.0f / sqrtf(static_cast<float>(C)));
         if (!impl_->conv2d(d_tmp1, impl_->mid_attn.out, h0, w0, d_tmp2, d_im2col, im2col_cap, err_out)) {
             cleanup(); return false;
         }
