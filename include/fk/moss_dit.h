@@ -101,10 +101,12 @@ public:
     bool load(const std::string& transformer_dir_or_file,
               const MossConfig& cfg = {},
               int max_resident_blocks = -1,
-              std::string* err_out = nullptr);
+              std::string* err_out = nullptr,
+              bool online_fp8 = false);
     void unload() noexcept;
 
     bool is_loaded() const noexcept;
+    bool is_fp8() const noexcept;
     const MossConfig& config() const noexcept;
     int resident_blocks() const noexcept;
     int streamed_blocks() const noexcept;

@@ -90,6 +90,7 @@ struct CliOptions {
     fk::Fp4Mode fp4_mode = fk::Fp4Mode::AllFp4;
     bool use_cuda_graph = true;
     bool use_fp8_attn = false;
+    bool use_fp8_dit = false;
     int staged_mode = -1; // -1 = auto, 0 = resident all, 1 = staged low-VRAM
     int tiled_vae = -1;   // -1 = auto (>1MP -> tiled), 0 = untiled, 1 = tiled
     int vae_tile_size = 64;
@@ -242,6 +243,7 @@ struct GenRequest {
     fk::Fp4Mode fp4_mode = fk::Fp4Mode::AllFp4;
     bool use_cuda_graph = true;
     bool use_fp8_attn = false;
+    bool use_fp8_dit = false;
     int tiled_vae = -1;
     float lora_scale = 1.0f; // runtime multiplier for --lora-mode side
     std::string init_image_path;
@@ -393,6 +395,8 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             opt.enable_prompt_cache = false;
         } else if (a == "--fp8-attn") {
             opt.use_fp8_attn = true;
+        } else if (a == "--fp8-dit") {
+            opt.use_fp8_dit = true;
         } else if (a == "--staged") {
             opt.staged_mode = 1;
         } else if (a == "--resident") {
@@ -1344,7 +1348,7 @@ int run_moss_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
 
         fk::MossDitEngine dit;
         const auto t0 = std::chrono::steady_clock::now();
-        if (!dit.load(opt.dit_path, {}, opt.max_resident_blocks, &err)) {
+        if (!dit.load(opt.dit_path, {}, opt.max_resident_blocks, &err, opt.use_fp8_dit)) {
             std::fprintf(stderr, "Failed to load MOSS DiT: %s\n", err.c_str());
             return 1;
         }
@@ -1355,6 +1359,7 @@ int run_moss_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
         scfg.height = opt.height;
         scfg.steps = steps;
         scfg.guidance_scale = cfg_scale;
+        scfg.fp8_attn = opt.use_fp8_attn;
         scfg.seed = opt.seed;
 
         fk::MossDitRunStats dst{};
@@ -1373,7 +1378,9 @@ int run_moss_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
         }
         const double mean = latents_out.empty() ? 0.0 : sum / static_cast<double>(latents_out.size());
         const double stdv = latents_out.empty() ? 0.0 : std::sqrt(std::max(0.0, sq / static_cast<double>(latents_out.size()) - mean * mean));
-        std::printf("  [Stage 2] MOSS 5B DiT (BF16): load=%.1f ms | denoise=%.1f ms (%.1f ms/step) | vram=%.2f GiB | lat mean=%.3f std=%.3f nan=%d\n",
+        std::printf("  [Stage 2] MOSS 5B DiT (%s%s): load=%.1f ms | denoise=%.1f ms (%.1f ms/step) | vram=%.2f GiB | lat mean=%.3f std=%.3f nan=%d\n",
+                    dit.is_fp8() ? "FP8 W8A8 TC" : "BF16 fused",
+                    scfg.fp8_attn ? "+FP8-FA" : "",
                     load_ms, dst.denoise_ms, dst.step_avg_ms,
                     static_cast<double>(dst.peak_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
                     mean, stdv, nans);
