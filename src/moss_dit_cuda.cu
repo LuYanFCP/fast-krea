@@ -1097,20 +1097,36 @@ bool MossDitEngine::sample(
             cudaMemcpyAsync(h_vel_neg.data(), d_vel_neg, lat_elems * 4, cudaMemcpyDeviceToHost, impl_->stream);
         }
 
+        const bool do_slg = (!scfg.slg_layers.empty() && scfg.slg_scale > 0.0f && skip_active);
+        std::vector<float> h_vel_skip;
+        if (do_slg) {
+            h_vel_skip.resize(lat_elems);
+            if (!check_cuda(cudaStreamSynchronize(impl_->stream), "moss pre-slg sync", err_out)) {
+                cleanup(); return false;
+            }
+            if (!impl_->run_forward(d_lat, h_lat, w_lat, d_pos_ctx, pos_len, d_rope_pos,
+                                    d_mod, d_head_mod, scfg.slg_layers, scfg.fp8_attn, d_vel_neg,
+                                    d_x, d_xn, d_q, d_k, d_v, d_attn_out, d_qkv_buf,
+                                    d_ffn_ug, d_ffn_h, d_ffn_o, d_txt_tmp, d_vid_tmp,
+                                    d_fp8_x, d_row_scale, err_out)) {
+                cleanup(); return false;
+            }
+            cudaMemcpyAsync(h_vel_skip.data(), d_vel_neg, lat_elems * 4, cudaMemcpyDeviceToHost, impl_->stream);
+        }
+
         if (!check_cuda(cudaStreamSynchronize(impl_->stream), "moss step sync", err_out)) {
             cleanup(); return false;
         }
 
         const float gs = scfg.guidance_scale;
-        if (do_cfg) {
-            for (size_t i = 0; i < lat_elems; ++i) {
-                float v = h_vel_neg[i] + gs * (h_vel_pos[i] - h_vel_neg[i]);
-                latents_out[i] += dt * v;
+        const float ss = scfg.slg_scale;
+        for (size_t i = 0; i < lat_elems; ++i) {
+            float v = do_cfg ? (h_vel_neg[i] + gs * (h_vel_pos[i] - h_vel_neg[i])) : h_vel_pos[i];
+            if (do_slg) {
+                if (!do_cfg) v = h_vel_skip[i];
+                v += ss * (h_vel_pos[i] - h_vel_skip[i]);
             }
-        } else {
-            for (size_t i = 0; i < lat_elems; ++i) {
-                latents_out[i] += dt * h_vel_pos[i];
-            }
+            latents_out[i] += dt * v;
         }
         if (scfg.on_step) {
             scfg.on_step(step + 1, num_steps, scfg.on_step_user);

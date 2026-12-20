@@ -91,6 +91,12 @@ struct CliOptions {
     bool use_cuda_graph = true;
     bool use_fp8_attn = false;
     bool use_fp8_dit = false;
+    // MOSS-Image Skip-Layer Guidance (SLG) CLI options
+    std::string uncond_skip_layers_str = "22"; // default: block 22; "none" or "" disables
+    std::string slg_layers_str;
+    float slg_scale = 0.0f;
+    float slg_start = 0.0f;
+    float slg_stop = 1.0f;
     int staged_mode = -1; // -1 = auto, 0 = resident all, 1 = staged low-VRAM
     int tiled_vae = -1;   // -1 = auto (>1MP -> tiled), 0 = untiled, 1 = tiled
     int vae_tile_size = 64;
@@ -244,6 +250,12 @@ struct GenRequest {
     bool use_cuda_graph = true;
     bool use_fp8_attn = false;
     bool use_fp8_dit = false;
+    // MOSS-Image Skip-Layer Guidance (SLG) CLI options
+    std::string uncond_skip_layers_str = "22"; // default: block 22; "none" or "" disables
+    std::string slg_layers_str;
+    float slg_scale = 0.0f;
+    float slg_start = 0.0f;
+    float slg_stop = 1.0f;
     int tiled_vae = -1;
     float lora_scale = 1.0f; // runtime multiplier for --lora-mode side
     std::string init_image_path;
@@ -397,6 +409,26 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             opt.use_fp8_attn = true;
         } else if (a == "--fp8-dit") {
             opt.use_fp8_dit = true;
+        } else if (a == "--uncond-skip-layers") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            opt.uncond_skip_layers_str = v;
+        } else if (a == "--slg-layers") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            opt.slg_layers_str = v;
+        } else if (a == "--slg-scale") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            opt.slg_scale = std::max(0.0f, static_cast<float>(std::atof(v)));
+        } else if (a == "--slg-start") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            opt.slg_start = std::clamp(static_cast<float>(std::atof(v)), 0.0f, 1.0f);
+        } else if (a == "--slg-stop") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            opt.slg_stop = std::clamp(static_cast<float>(std::atof(v)), 0.0f, 1.0f);
         } else if (a == "--staged") {
             opt.staged_mode = 1;
         } else if (a == "--resident") {
@@ -1295,10 +1327,6 @@ int run_moss_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
         return 1;
     }
 
-    auto format_moss_prompt = [](const std::string& p) {
-        return std::string("<|im_start|>user\n") + p + "<|im_end|>\n<|im_start|>assistant\n<think>\n";
-    };
-
     PromptEmbeddingCache pcache;
     pcache.init(opt.te_path + "_moss_qwen35_fp8", opt.enable_prompt_cache);
 
@@ -1340,33 +1368,81 @@ int run_moss_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
         }
     };
 
+    auto parse_layer_list = [](const std::string& spec) -> std::vector<int> {
+        std::vector<int> out;
+        if (spec.empty() || spec == "none" || spec == "NONE") return out;
+        std::stringstream ss(spec);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (!item.empty()) {
+                int idx = std::atoi(item.c_str());
+                if (idx >= 0 && idx < 42) out.push_back(idx);
+            }
+        }
+        return out;
+    };
+
     auto encode_one_cached = [&](const std::string& raw_prompt,
                                  std::vector<float>& emb_out,
                                  int& tok_count_out,
                                  bool& hit_out,
                                  std::string* e) -> bool {
-        const std::string formatted = format_moss_prompt(raw_prompt);
-        const std::vector<int32_t> ids = tok.encode(formatted);
+        // Parse ComfyUI/A1111 prompt weights: (phrase:1.2), (phrase), [phrase]
+        const fk::ParsedPrompt parsed = fk::parse_prompt_weights(raw_prompt);
+        const std::string prefix_str = "<|im_start|>user\n";
+        const std::string suffix_str = "<|im_end|>\n<|im_start|>assistant\n<think>\n";
+        const std::vector<int32_t> prefix_ids = tok.encode(prefix_str);
+        const std::vector<int32_t> suffix_ids = tok.encode(suffix_str);
+
+        std::vector<int32_t> ids = prefix_ids;
+        std::vector<float> weights(prefix_ids.size(), 1.0f);
+        for (const auto& seg : parsed.segments) {
+            if (seg.text.empty()) continue;
+            auto seg_ids = tok.encode(seg.text);
+            ids.insert(ids.end(), seg_ids.begin(), seg_ids.end());
+            weights.insert(weights.end(), seg_ids.size(), seg.weight);
+        }
+        ids.insert(ids.end(), suffix_ids.begin(), suffix_ids.end());
+        weights.insert(weights.end(), suffix_ids.size(), 1.0f);
+
+        const std::string cache_key = prefix_str + parsed.plain_text + suffix_str;
         tok_count_out = static_cast<int>(ids.size());
         const size_t expected_bytes = static_cast<size_t>(tok_count_out) * 4096ULL * sizeof(float);
 
         std::vector<uint8_t> cached;
-        const char* tier = pcache.try_get(formatted, tok_count_out, tok_count_out, expected_bytes, cached);
+        const char* tier = pcache.try_get(cache_key, tok_count_out, tok_count_out, expected_bytes, cached);
         if (tier) {
             emb_out.resize(static_cast<size_t>(tok_count_out) * 4096ULL);
             std::memcpy(emb_out.data(), cached.data(), expected_bytes);
             hit_out = true;
-            return true;
+        } else {
+            hit_out = false;
+            if (!te.is_loaded() && dit.is_loaded() && vram_free_gib() < 7.2) {
+                dit.unload();
+            }
+            if (!ensure_te(e)) return false;
+            fk::Qwen35EncodeStats st{};
+            if (!te.encode(ids, emb_out, &st, e)) return false;
+            pcache.put(cache_key, tok_count_out, tok_count_out, emb_out.data(), expected_bytes);
         }
-        hit_out = false;
-        // Free DiT if we don't have enough VRAM for Qwen3.5-9B TE (~6.5 GiB + 0.5 GiB margin)
-        if (!te.is_loaded() && dit.is_loaded() && vram_free_gib() < 7.2) {
-            dit.unload();
+
+        // Apply RMS-preserving FP32 token weighting if any segment deviates from 1.0
+        if (parsed.has_weights && !emb_out.empty()) {
+            double sq_before = 0.0;
+            for (float v : emb_out) sq_before += static_cast<double>(v) * v;
+            for (int t = 0; t < tok_count_out; ++t) {
+                const float wt = weights[t];
+                if (std::fabs(wt - 1.0f) < 1e-5f) continue;
+                float* row = emb_out.data() + static_cast<size_t>(t) * 4096ULL;
+                for (int d = 0; d < 4096; ++d) row[d] *= wt;
+            }
+            double sq_after = 0.0;
+            for (float v : emb_out) sq_after += static_cast<double>(v) * v;
+            if (sq_after > 1e-12 && sq_before > 1e-12) {
+                const float rescale = static_cast<float>(std::sqrt(sq_before / sq_after));
+                for (float& v : emb_out) v *= rescale;
+            }
         }
-        if (!ensure_te(e)) return false;
-        fk::Qwen35EncodeStats st{};
-        if (!te.encode(ids, emb_out, &st, e)) return false;
-        pcache.put(formatted, tok_count_out, tok_count_out, emb_out.data(), expected_bytes);
         return true;
     };
 
@@ -1377,6 +1453,9 @@ int run_moss_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
                             int steps, float cfg_scale,
                             uint64_t seed,
                             bool fp8_attn,
+                            const std::vector<int>& uncond_skip,
+                            const std::vector<int>& slg_layers,
+                            float slg_scale, float slg_start, float slg_stop,
                             bool serve_progress,
                             MossReqResult& res) -> bool {
         const auto t_req0 = std::chrono::steady_clock::now();
@@ -1414,6 +1493,11 @@ int run_moss_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
         scfg.steps = steps;
         scfg.guidance_scale = cfg_scale;
         scfg.fp8_attn = fp8_attn;
+        scfg.uncond_skip_layers = uncond_skip;
+        scfg.slg_layers = slg_layers;
+        scfg.slg_scale = slg_scale;
+        scfg.slg_start = slg_start;
+        scfg.slg_stop = slg_stop;
         scfg.seed = seed;
         scfg.on_step = serve_progress ? emit_moss_progress : nullptr;
         scfg.on_step_user = &serve_progress;
@@ -1535,9 +1619,23 @@ int run_moss_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
             width = round_up(width, 16);
             height = round_up(height, 16);
 
+            std::string req_uncond_skip = opt.uncond_skip_layers_str;
+            std::string req_slg_layers = opt.slg_layers_str;
+            float req_slg_scale = opt.slg_scale;
+            float req_slg_start = opt.slg_start;
+            float req_slg_stop = opt.slg_stop;
+            req_json.get_string("uncond_skip_layers", req_uncond_skip);
+            req_json.get_string("slg_layers", req_slg_layers);
+            if (req_json.get_double("slg_scale", dv)) req_slg_scale = std::max(0.0f, static_cast<float>(dv));
+            if (req_json.get_double("slg_start", dv)) req_slg_start = std::clamp(static_cast<float>(dv), 0.0f, 1.0f);
+            if (req_json.get_double("slg_stop", dv)) req_slg_stop = std::clamp(static_cast<float>(dv), 0.0f, 1.0f);
+
             MossReqResult res;
             const bool ok = run_moss_one(prompt, neg_prompt, out_png, width, height, steps, cfg_scale,
-                                         seed, fp8_attn, /*serve_progress=*/true, res);
+                                         seed, fp8_attn,
+                                         parse_layer_list(req_uncond_skip), parse_layer_list(req_slg_layers),
+                                         req_slg_scale, req_slg_start, req_slg_stop,
+                                         /*serve_progress=*/true, res);
             std::string reply = "{\"id\":" + id_raw + ",\"ok\":" + (ok ? "true" : "false");
             if (ok) {
                 reply += ",\"out\":\"" + fk::json_escape(out_png) + "\"";
@@ -1572,7 +1670,10 @@ int run_moss_t2i(const CliOptions& opt, const cudaDeviceProp& prop) {
 
     MossReqResult res;
     if (!run_moss_one(prompt, opt.neg_prompt, opt.output_path, opt.width, opt.height,
-                      default_steps, default_cfg, opt.seed, opt.use_fp8_attn, false, res)) {
+                      default_steps, default_cfg, opt.seed, opt.use_fp8_attn,
+                      parse_layer_list(opt.uncond_skip_layers_str), parse_layer_list(opt.slg_layers_str),
+                      opt.slg_scale, opt.slg_start, opt.slg_stop,
+                      false, res)) {
         std::fprintf(stderr, "MOSS generation failed: %s\n", res.error.c_str());
         return 1;
     }

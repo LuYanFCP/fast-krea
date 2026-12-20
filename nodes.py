@@ -819,6 +819,9 @@ class FastMossSampler:
                 "neg_prompt": ("STRING", {"default": "", "multiline": True}),
                 "free_comfy_vram": ("BOOLEAN", {"default": True}),
                 "batch_size": ("INT", {"default": 1, "min": 1, "max": 16, "step": 1}),
+                "uncond_skip_layers": ("STRING", {"default": "22", "multiline": False}),
+                "slg_layers": ("STRING", {"default": "", "multiline": False}),
+                "slg_scale": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 10.0, "step": 0.1}),
             },
         }
 
@@ -843,6 +846,9 @@ class FastMossSampler:
         neg_prompt="",
         free_comfy_vram=True,
         batch_size=1,
+        uncond_skip_layers="22",
+        slg_layers="",
+        slg_scale=0.0,
     ):
         if not str(prompt).strip():
             raise FastKreaError("prompt is empty")
@@ -894,6 +900,9 @@ class FastMossSampler:
                 fp8_dit=bool(fp8_dit),
                 fp8_attn=bool(fp8_attn),
                 prompt_cache=bool(prompt_cache),
+                uncond_skip_layers=str(uncond_skip_layers),
+                slg_layers=str(slg_layers),
+                slg_scale=float(slg_scale),
                 exe_hint=str(executable).strip(),
                 on_progress=on_progress,
             )

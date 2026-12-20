@@ -649,6 +649,9 @@ class EngineManager:
         fp8_dit: bool = True,
         fp8_attn: bool = True,
         prompt_cache: bool = True,
+        uncond_skip_layers: str = "22",
+        slg_layers: str = "",
+        slg_scale: float = 0.0,
         exe_hint: str = "",
         timeout: float = REQUEST_TIMEOUT,
         on_progress: Optional[Any] = None,
@@ -678,6 +681,9 @@ class EngineManager:
             "cfg": float(cfg),
             "seed": int(seed),
             "fp8_attn": bool(fp8_attn),
+            "uncond_skip_layers": str(uncond_skip_layers),
+            "slg_layers": str(slg_layers),
+            "slg_scale": float(slg_scale),
         }
         with self._lock:
             key = (str(exe), launch.key())
