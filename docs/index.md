@@ -15,6 +15,7 @@ This directory documents the core engineering architecture and inference optimiz
 | [**`lora_side_branch.md`**](lora_side_branch.md) | Runtime BF16 LoRA side-branch (`--lora-mode side`) | Keeps quantized NVFP4/FP8 weights bit-exact (**0 quantization loss** vs ~13% survival on NVFP4 merge), eliminates ~20.7 s load-time merge on streamed BF16 blocks, and supports per-request `lora_scale`. |
 | [**`qwen_image_21.md`**](qwen_image_21.md) | Qwen-Image-2.1-Turbo T2I / I2I / FP8 / LoRA | Full zero-Python pipeline with `--serve` resident mode, **SM120 row-wise FP8 W8A8 Tensor Core GEMM** + fused QKV/SwiGLU epilogue (**`32/32 res`**, **`7.17 GiB`**, **`233.6 ms`/decode step**, **`2.54 s` denoise**, **`28.43 dB PSNR`** vs BF16), and online FP8 **Qwen3-VL-8B TE** (**`6.47 GiB`**). |
 | [**`qwen21_inpaint.md`**](qwen21_inpaint.md) | Qwen-Image-2.1 Latent Mask Inpainting (`--mask`) | Exact Flow-Matching latent mask blending with separable box-blur feathering (`--mask-blur`), ComfyUI `MASK` port & `workflows/qwen21_inpaint.json`: **`43.51 dB PSNR`** (`MAE=0.89`) unmasked fidelity. |
+| [**`moss_image.md`**](moss_image.md) | MOSS-Image-SFT T2I (`--model moss`) | **5B 42-layer DiT** + **Qwen3.5-9B** (64 KiB SMEM Gated DeltaNet + SM120 FP8 W8A8 TC) + **FLUX.2 VAE** (Flash `mid_attn` + 2K tiling): **`405.2 ms/step`** (**2.63×**), **`5.04 GiB` DiT VRAM**, **`12.52 s` hot `--serve` E2E**, `workflows/moss_t2i.json`. |
 
 ## Recent Milestones (`LUY-10` – `LUY-19`)
 
@@ -31,6 +32,7 @@ This directory documents the core engineering architecture and inference optimiz
 - **Krea-2 `dskchan` Img2Img & Latent Mask Inpainting Demo (`46.39 dB` unmasked)**: [`images/krea2_dskchan_inpaint_demo.png`](images/krea2_dskchan_inpaint_demo.png)
 - **Qwen-Image-2.1 `dskchan` BF16 vs FP8 W8A8 TC Demo (`242 ms/step`, `7.22 GiB`, `26.24 dB`)**: [`images/qwen21_dskchan_fp8_vs_bf16.png`](images/qwen21_dskchan_fp8_vs_bf16.png)
 - **Krea-2 (`29_c1-st9000`) → Qwen-Image-2.1 FP8 I2I Edit (`dafeiyu` Bedroom)**: [`images/krea2_to_qwen21_dafeiyu_demo.png`](images/krea2_to_qwen21_dafeiyu_demo.png)
+- **MOSS-Image-SFT BF16 vs SM120 FP8 W8A8 TC + FP8-FA (`405 ms/step`, `5.04 GiB`, bilingual text)**: [`images/moss_whale_bf16_vs_fp8.png`](images/moss_whale_bf16_vs_fp8.png)
 
 ---
 

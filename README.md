@@ -52,6 +52,7 @@ On an **RTX 5080 (16 GB, Windows WDDM)**, `fast-krea` keeps the entire 3-model p
 | **Portrait + 6× Stacked LoRAs (1,584 pairs, Tiled VAE)** | `1152×1664` | 8 | `3.74 s` (`466.9 ms/step`) | **`4.04 s`** | `14.59 / 15.89 GiB` |
 | **Landscape 3:2 (`--fp8-attn`, Tiled VAE)** | `1440×960` | 8 | `2.64 s` (`330.6 ms/step`) | **`2.90 s`** | `14.49 / 15.89 GiB` |
 | **Landscape 3:2 High-Precision (`--fp4-mode mixed`, FP16-MMA)** | `1440×960` | 8 | `7.45 s` (`934.1 ms/step`) | **`7.71 s`** | `14.61 / 15.89 GiB` |
+| **MOSS-Image-SFT (`--model moss --fp8-dit --fp8-attn --serve`)** | `1024×1024` | 30 | `11.91 s` (`397 ms/step`) | **`12.52 s`** | **`5.04 GiB` DiT** (`9.17 GiB` free) |
 
 ---
 

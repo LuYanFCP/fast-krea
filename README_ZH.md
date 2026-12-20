@@ -39,6 +39,7 @@
   - 支持 Diffusers/PEFT（`lora_A/B`）、原生与 Kohya（`lora_down/up` + `.alpha`）三种 `.safetensors` LoRA 格式；
   - `--lora-mode merge`：加载时在 GPU 权重空间一次性融合并重回目标精度，**推理期 0 ms 额外耗时**；但在 **NVFP4 上只有约 13% 的增量能活下来**（4-bit 网格步长 50–100%，而增量只有权重的 1–2%）；
   - `--lora-mode side`（**默认**）：量化权重**逐位不动**，运行时以 BF16 旁路计算 `scale * B (A x)` —— **零量化损失**（额外算力约 1%，2560×1088 实测耗时 +20–25%），且强度可**逐请求**调整（`--serve` 的 `"lora_scale"` 字段），无需重载权重。
+- **MOSS-Image-SFT 原生支持（`--model moss`）**：内置 **5B 42 层单流 DiT** + **Qwen3.5-9B**（24 层 Gated DeltaNet + 8 层 256-dim Gated GQA，64 KiB SMEM 状态）+ **FLUX.2 VAE**（Flash `mid_attn` + 2K 分块解码），RTX 5080 上 **FP8 W8A8 TC + `--fp8-attn`** 实测 **`405.2 ms/step`**（`5.04 GiB` DiT），`--serve` 热出图 **`12.52 s`**（30 steps，`1024×1024`），详见 [docs/moss_image.md](docs/moss_image.md)。
 
 ---
 

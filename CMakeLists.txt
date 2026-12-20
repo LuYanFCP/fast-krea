@@ -166,3 +166,12 @@ if(MSVC)
     )
 endif()
 add_test(NAME test_prompt_weight COMMAND test_prompt_weight)
+
+add_executable(test_moss tests/test_moss.cpp)
+target_link_libraries(test_moss PRIVATE fast_krea_core)
+if(MSVC)
+    target_compile_options(test_moss PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4 /O2 /permissive- /utf-8 /EHsc>
+    )
+endif()
+add_test(NAME test_moss COMMAND test_moss)
