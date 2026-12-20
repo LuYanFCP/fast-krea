@@ -6,6 +6,7 @@ const STATUS_NODES = new Set([
     "FastKreaLoraStack",
     "FastKreaSampler",
     "FastQwen21Sampler",
+    "FastMossSampler",
 ]);
 
 function setNodeStatusText(node, textLines) {

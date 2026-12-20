@@ -31,6 +31,7 @@ CATEGORY = "fast-krea"
 CATEGORY_COMMON = "fast-krea/common"
 CATEGORY_KREA2 = "fast-krea/krea2"
 CATEGORY_QWEN21 = "fast-krea/qwen21"
+CATEGORY_MOSS = "fast-krea/moss"
 AUTO = "auto"
 PLUGIN_DIR = Path(__file__).resolve().parent
 
@@ -795,6 +796,133 @@ class FastQwen21Sampler:
         }
 
 
+class FastMossSampler:
+    """MOSS-Image-SFT T2I node (5B 42-layer DiT + Qwen3.5-9B TE + FLUX.2 VAE, native CUDA)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": True}),
+                "moss_dir": ("STRING", {"default": "moss_image_sft", "multiline": False}),
+                "width": ("INT", {"default": 1024, "min": 256, "max": 2048, "step": 16}),
+                "height": ("INT", {"default": 1024, "min": 256, "max": 2048, "step": 16}),
+                "steps": ("INT", {"default": 30, "min": 1, "max": 100, "step": 1}),
+                "cfg": ("FLOAT", {"default": 3.0, "min": 1.0, "max": 15.0, "step": 0.1}),
+                "seed": ("INT", {"default": 42, "min": 0, "max": 0xFFFFFFFFFFFF, "control_after_generate": True}),
+                "fp8_dit": ("BOOLEAN", {"default": True}),
+                "fp8_attn": ("BOOLEAN", {"default": True}),
+                "prompt_cache": ("BOOLEAN", {"default": True}),
+                "executable": ("STRING", {"default": "", "multiline": False}),
+            },
+            "optional": {
+                "neg_prompt": ("STRING", {"default": "", "multiline": True}),
+                "free_comfy_vram": ("BOOLEAN", {"default": True}),
+                "batch_size": ("INT", {"default": 1, "min": 1, "max": 16, "step": 1}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("image",)
+    FUNCTION = "generate"
+    CATEGORY = CATEGORY_MOSS
+
+    def generate(
+        self,
+        prompt,
+        moss_dir,
+        width,
+        height,
+        steps,
+        cfg,
+        seed,
+        fp8_dit,
+        fp8_attn,
+        prompt_cache,
+        executable,
+        neg_prompt="",
+        free_comfy_vram=True,
+        batch_size=1,
+    ):
+        if not str(prompt).strip():
+            raise FastKreaError("prompt is empty")
+
+        if free_comfy_vram:
+            globals()["free_comfy_vram"]()
+
+        # Resolve moss_dir against ComfyUI models/, plugin models/, or absolute path
+        raw = str(moss_dir or "moss_image_sft").strip()
+        mdir: Optional[Path] = None
+        if os.path.isabs(raw) and Path(raw).is_dir():
+            mdir = Path(raw).resolve()
+        else:
+            for base in (Path(default_model_dir()), plugin_model_dir()):
+                cand = base / raw
+                if cand.is_dir():
+                    mdir = cand.resolve()
+                    break
+        if mdir is None:
+            raise FastKreaError(
+                f"moss_dir not found: '{raw}' "
+                f"(checked {Path(default_model_dir()) / raw} and {plugin_model_dir() / raw})"
+            )
+
+        n_batch = max(1, min(16, int(batch_size)))
+        out_dir = temp_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        run_tag = uuid.uuid4().hex[:12]
+
+        images: List[Any] = []
+        ui_images: List[Dict[str, str]] = []
+        reply: Dict[str, Any] = {}
+        set_item, on_progress = make_batch_progress_callback(n_batch, int(steps))
+        t0 = time.time()
+        for b in range(n_batch):
+            set_item(b)
+            filename = f"fast_moss_{run_tag}.png" if n_batch == 1 else f"fast_moss_{run_tag}_{b}.png"
+            out_path = str(out_dir / filename)
+            reply = ENGINE.generate_moss(
+                prompt=str(prompt),
+                neg_prompt=str(neg_prompt or ""),
+                out_path=out_path,
+                width=int(width),
+                height=int(height),
+                steps=int(steps),
+                cfg=float(cfg),
+                seed=int(seed) + b,
+                moss_dir=str(mdir),
+                fp8_dit=bool(fp8_dit),
+                fp8_attn=bool(fp8_attn),
+                prompt_cache=bool(prompt_cache),
+                exe_hint=str(executable).strip(),
+                on_progress=on_progress,
+            )
+            if not os.path.isfile(out_path):
+                raise FastKreaError(f"MOSS-Image-SFT did not produce an image at {out_path}")
+            images.append(load_image_tensor(out_path))
+            ui_images.append({"filename": filename, "subfolder": "", "type": "temp"})
+
+        elapsed = time.time() - t0
+        tm = reply.get("timings_ms", {}) or {}
+        fmt = "FP8 W8A8 TC" if fp8_dit else "BF16"
+        fa = "+FP8-FA" if fp8_attn else ""
+        free_g = reply.get("vram_free_gib", "")
+        status_line = (
+            f"MOSS-Image-SFT [{fmt}{fa}] {n_batch}x {width}x{height} ({steps} steps, CFG={cfg:.1f}) "
+            f"in {elapsed:.2f}s (te={tm.get('te', 0):.0f}ms, dit={tm.get('dit', 0):.0f}ms, "
+            f"vae={tm.get('vae', 0):.0f}ms, free={free_g} GiB)"
+        )
+        log(status_line)
+
+        return {
+            "ui": {
+                "images": ui_images,
+                "text": [status_line],
+            },
+            "result": (concat_image_tensors(images),),
+        }
+
+
 class FastKreaUnload:
     """Stops the resident fast-krea engine to immediately release all native CUDA VRAM."""
 
@@ -822,6 +950,7 @@ NODE_CLASS_MAPPINGS = {
     "FastKreaLoraStack": FastKreaLoraStack,
     "FastKreaSampler": FastKreaSampler,
     "FastQwen21Sampler": FastQwen21Sampler,
+    "FastMossSampler": FastMossSampler,
     "FastKreaUnload": FastKreaUnload,
 }
 
@@ -831,5 +960,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "FastKreaLoraStack": "Fast Common LoRA Stack",
     "FastKreaSampler": "Fast Krea 2 Sampler",
     "FastQwen21Sampler": "Fast Qwen-Image 2.1 Turbo Sampler (T2I / I2I)",
+    "FastMossSampler": "Fast MOSS-Image-SFT Sampler (T2I)",
     "FastKreaUnload": "Fast Common Unload / Free VRAM",
 }

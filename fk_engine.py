@@ -130,6 +130,50 @@ class LaunchConfig:
 
 
 @dataclass
+class MossLaunchConfig:
+    """Launch-time settings for a resident MOSS-Image-SFT ``--serve`` process."""
+
+    model_dir: str = ""
+    moss_dir: str = ""
+    fp8_dit: bool = True
+    fp8_attn: bool = True
+    prompt_cache: bool = True
+
+    def argv(self) -> List[str]:
+        args = ["--model", "moss"]
+        if self.moss_dir:
+            p = Path(self.moss_dir)
+            args += [
+                "--dit", str(p / "transformer"),
+                "--te", str(p / "text_encoder"),
+                "--tokenizer", str(p / "tokenizer"),
+                "--vae", str(p / "vae" / "diffusion_pytorch_model.safetensors"),
+            ]
+        elif self.model_dir:
+            args += ["--model-dir", str(self.model_dir)]
+        if self.fp8_dit:
+            args.append("--fp8-dit")
+        if self.fp8_attn:
+            args.append("--fp8-attn")
+        if not self.prompt_cache:
+            args.append("--no-prompt-cache")
+        return args
+
+    def key(self) -> str:
+        return json.dumps(
+            {
+                "model": "moss",
+                "model_dir": self.model_dir,
+                "moss_dir": self.moss_dir,
+                "fp8_dit": bool(self.fp8_dit),
+                "fp8_attn": bool(self.fp8_attn),
+                "prompt_cache": bool(self.prompt_cache),
+            },
+            sort_keys=True,
+        )
+
+
+@dataclass
 class Qwen21LaunchConfig:
     """Launch-time settings for a resident Qwen-Image-2.1-Turbo ``--serve`` process."""
 
@@ -589,6 +633,77 @@ class EngineManager:
                 raise FastKreaError(str(reply.get("error", "unknown Qwen-Image-2.1 engine error")))
             reply["elapsed_s"] = time.time() - t0
             reply.setdefault("mode", "qwen21_i2i_serve" if refs else "qwen21_t2i_serve")
+            return reply
+
+    def generate_moss(
+        self,
+        prompt: str,
+        out_path: str,
+        width: int = 1024,
+        height: int = 1024,
+        steps: int = 30,
+        cfg: float = 3.0,
+        seed: int = 42,
+        neg_prompt: str = "",
+        moss_dir: str = "",
+        fp8_dit: bool = True,
+        fp8_attn: bool = True,
+        prompt_cache: bool = True,
+        exe_hint: str = "",
+        timeout: float = REQUEST_TIMEOUT,
+        on_progress: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Runs MOSS-Image-SFT via persistent ``--model moss --serve`` process."""
+        exe = find_executable(exe_hint)
+        if exe is None:
+            raise FastKreaError(
+                "Could not find the 'fast-krea' executable. Build it (cmake --build build) "
+                "or pass its path in the 'executable' widget / FK_EXE env var."
+            )
+        model_dir = str(Path(moss_dir).resolve().parent) if moss_dir else str(PLUGIN_DIR / "models")
+        launch = MossLaunchConfig(
+            model_dir=model_dir,
+            moss_dir=str(Path(moss_dir).resolve()) if moss_dir else "",
+            fp8_dit=bool(fp8_dit),
+            fp8_attn=bool(fp8_attn),
+            prompt_cache=bool(prompt_cache),
+        )
+        request: Dict[str, Any] = {
+            "prompt": str(prompt),
+            "neg_prompt": str(neg_prompt or ""),
+            "out": str(out_path),
+            "width": int(width),
+            "height": int(height),
+            "steps": int(steps),
+            "cfg": float(cfg),
+            "seed": int(seed),
+            "fp8_attn": bool(fp8_attn),
+        }
+        with self._lock:
+            key = (str(exe), launch.key())
+            if self._proc is None or not self._proc.alive or self._key != key:
+                self._stop_locked()
+                proc = ServeProcess(exe, launch)  # type: ignore[arg-type]
+                try:
+                    proc.start()
+                    proc.wait_ready()
+                except FastKreaError:
+                    proc.stop()
+                    raise
+                self._proc = proc
+                self._key = key
+
+            t0 = time.time()
+            try:
+                reply = self._proc.request(request, timeout=timeout, on_progress=on_progress)
+            except FastKreaError:
+                self._stop_locked()
+                raise
+
+            if not reply.get("ok"):
+                raise FastKreaError(str(reply.get("error", "unknown MOSS engine error")))
+            reply["elapsed_s"] = time.time() - t0
+            reply.setdefault("mode", "moss_t2i_serve")
             return reply
 
     @property
